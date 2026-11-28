@@ -59,9 +59,9 @@ CURATED_DEMO_CLAIMS: list[dict[str, str]] = [
         "en_seed": "The COVID-19 vaccine contains microchips that track every person's location.",
     },
     {
-        "title": "3. Arabic RTL Climate Consensus (WMO)",
-        "claim": "أعلنت منظمة الأرصاد العالمية أن العقد الماضي كان الأكثر حرارة في التاريخ المسجل.",
-        "en_seed": "The World Meteorological Organization announced that the past decade was the warmest on record.",
+        "title": "3. Arabic RTL Geography Fact (Oceans 71%)",
+        "claim": "تغطي المحيطات حوالي 71 بالمئة من سطح الأرض.",
+        "en_seed": "Oceans cover about 71 percent of Earth's surface.",
     },
     {
         "title": "4. Space Myth: Great Wall Visible from the Moon",
@@ -69,9 +69,9 @@ CURATED_DEMO_CLAIMS: list[dict[str, str]] = [
         "en_seed": "The Great Wall of China is clearly visible from the Moon with the naked eye.",
     },
     {
-        "title": "5. Medical Consensus: Antibiotics vs. Viruses",
-        "claim": "Antibiotics are effective against bacterial infections but do not cure viral illnesses like influenza or the common cold.",
-        "en_seed": "Antibiotics are effective against bacterial infections but do not cure viral illnesses like influenza or the common cold.",
+        "title": "5. Astronomy Fact: Brightest Star (Sirius)",
+        "claim": "Sirius is the brightest star in the night sky.",
+        "en_seed": "Sirius is the brightest star in the night sky.",
     },
     {
         "title": "6. Out-of-Scope Claim (< 0.60 Relevance Gate)",
@@ -585,8 +585,9 @@ class LivePolyVerityEngine:
                 explanation=localized_expl if lang == "en" else f"{localized_expl}\n\n[EN] {en_expl}",
             )
 
-        joined_ev = " ||| ".join(top_texts)
-        probs = self._run_verifier(norm_claim, joined_ev)
+        # Judge the single most relevant passage (matches single-premise NLI training);
+        # passages #2-#3 are still displayed as context.
+        probs = self._run_verifier(norm_claim, top_texts[0])
         verdict, conf, raw_pred = apply_abstention(probs, tau)
 
         en_expl = (
@@ -682,46 +683,132 @@ class LivePolyVerityEngine:
 # ---------------------------------------------------------------------------
 # HTML Renderers & Gradio Two-Tab Interface
 # ---------------------------------------------------------------------------
+# Cards use Gradio's own CSS variables so text stays readable in light AND dark mode.
+UI_CSS = """
+.pv-wrap {font-family: inherit; color: var(--body-text-color);}
+.pv-card {border: 1px solid var(--border-color-primary); border-radius: 14px; padding: 18px 20px;
+          background: var(--block-background-fill); margin-bottom: 12px;}
+.pv-verdict {border-width: 2px;}
+.pv-row {display: flex; align-items: center; gap: 14px; flex-wrap: wrap;}
+.pv-badge {display: inline-flex; align-items: center; gap: 8px; color: #fff; font-weight: 800;
+           font-size: 22px; letter-spacing: .5px; padding: 8px 18px; border-radius: 999px;}
+.pv-sub {font-size: 15px; line-height: 1.45; margin: 10px 0 4px;}
+.pv-meta {font-size: 13px; color: var(--body-text-color-subdued); margin-top: 8px;}
+.pv-meter {position: relative; height: 12px; border-radius: 999px; background: var(--border-color-primary);
+           overflow: visible; margin: 14px 0 4px;}
+.pv-meter > .fill {height: 12px; border-radius: 999px;}
+.pv-meter > .tick {position: absolute; top: -5px; width: 2px; height: 22px; background: var(--body-text-color);}
+.pv-meter-lbl {display: flex; justify-content: space-between; font-size: 12px;
+               color: var(--body-text-color-subdued);}
+.pv-claim {font-size: 16px; font-weight: 600; margin: 12px 0 0;}
+.pv-chip {display: inline-block; font-size: 12px; font-weight: 700; padding: 3px 9px; border-radius: 999px;
+          border: 1px solid var(--border-color-primary); color: var(--body-text-color);}
+.pv-chip.used {background: var(--color-accent-soft); border-color: var(--color-accent);}
+.pv-ev-text {font-size: 15px; line-height: 1.5; margin: 10px 0 6px;}
+.pv-ev-tr {font-size: 13px; color: var(--body-text-color-subdued); border-left: 3px solid var(--border-color-primary);
+           padding-left: 10px; margin-top: 6px;}
+.pv-rel {display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--body-text-color-subdued);}
+.pv-rel > .bar {width: 70px; height: 6px; border-radius: 999px; background: var(--border-color-primary); overflow: hidden;}
+.pv-rel > .bar > i {display: block; height: 6px; background: var(--color-accent);}
+.pv-h {font-size: 14px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px;
+       color: var(--body-text-color-subdued); margin: 18px 0 8px;}
+.pv-grid {display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px;}
+.pv-lang {font-size: 13px; font-weight: 800; text-transform: uppercase; letter-spacing: .6px;
+          color: var(--body-text-color-subdued);}
+.pv-small-badge {display: inline-block; color: #fff; font-weight: 800; font-size: 13px; padding: 4px 11px;
+                 border-radius: 999px; margin-top: 10px;}
+.pv-summary {display: grid; grid-template-columns: 1fr 1fr; gap: 12px;}
+.pv-big {font-size: 30px; font-weight: 800;}
+details.pv-more summary {cursor: pointer; font-size: 13px; color: var(--body-text-color-subdued); margin-top: 10px;}
+"""
+
+VERDICT_ICON = {"Supports": "✓", "Refutes": "✗", "Not Enough Info": "?", ABSTAIN_LABEL: "~", NO_EVIDENCE_LABEL: "∅"}
+VERDICT_SHORT = {ABSTAIN_LABEL: "UNVERIFIED", NO_EVIDENCE_LABEL: "NO EVIDENCE FOUND"}
+SOURCE_NAMES = {"curated_kb": "Fact KB", "xnli": "XNLI corpus"}
+_DATE_PREFIX = re.compile(r"^\s*[^—\n]{0,30}\d[^—\n]{0,30}\s+—\s+")
+
+
+def _short(verdict: str) -> str:
+    return VERDICT_SHORT.get(verdict, verdict.upper())
+
+
+def _source_label(src: str) -> str:
+    src = str(src or "")
+    if src.startswith("xfact"):
+        return "X-FACT news"
+    return SOURCE_NAMES.get(src, "Corpus")
+
+
+def _clean_snippet(text: str) -> str:
+    """Drop leading scraped dates such as '21 de mar. de 2020 — ' from X-FACT web snippets (display only)."""
+    return _DATE_PREFIX.sub("", str(text)).strip()
+
+
+def _plain_sentence(res: dict[str, Any]) -> str:
+    verdict = res["verdict"]
+    if res.get("no_relevant_evidence"):
+        return ("This claim is outside what PolyVerity knows: nothing in its evidence index is close enough, "
+                "so it does not guess.")
+    if verdict == "Supports":
+        return "The most relevant evidence backs this claim."
+    if verdict == "Refutes":
+        return "The most relevant evidence contradicts this claim."
+    if verdict == "Not Enough Info":
+        return "Related evidence was found, but it neither confirms nor contradicts the claim."
+    lean = res.get("raw_pred_label", "")
+    return (f"The model leans <b>{html.escape(lean)}</b> but is only {res['confidence']:.0%} sure, below the "
+            f"{res['threshold']:.0%} needed, so it does not give a verdict.")
+
+
 def _render_verdict_html(res: dict[str, Any]) -> str:
     verdict = res["verdict"]
     color = VERDICT_COLORS.get(verdict, "#34495E")
     lang = res["detected_lang"]
     dir_attr = "rtl" if lang == "ar" else "ltr"
+    lang_name = LANG_NAMES.get(lang, lang)
+
     if res.get("no_relevant_evidence"):
         best_sc = float(res.get("best_evidence_score", 0.0))
         min_ev = float(res.get("min_evidence_score", MIN_EVIDENCE_SIMILARITY))
-        body_html = (
-            f"<div style='padding:10px;border-radius:6px;background:#f3f4f6;color:#374151;font-size:13px;'>"
-            f"<b>Relevance Gate Triggered:</b> Best evidence similarity (<b>{best_sc:.3f}</b>) is below the "
-            f"minimum relevance threshold (<b>{min_ev:.2f}</b>), so the NLI verifier was intentionally skipped.</div>"
-        )
-        right_meta = (
-            f"Detected: <b>{LANG_NAMES.get(lang, lang)} ({lang})</b> | "
-            f"Best Sim: <b>{best_sc:.3f}</b> (&lt; {min_ev:.2f}) | Mode: <code>{res['mode']}</code>"
-        )
+        meter = ""
+        meta = (f"Detected language: <b>{html.escape(lang_name)}</b> · best match relevance "
+                f"<b>{best_sc:.2f}</b>, needs {min_ev:.2f}")
+        scores = ""
     else:
-        probs = res["probabilities"]
-        body_html = "".join(
-            f"<div style='margin:4px 0;font-size:13px;'><b>{html.escape(k)}:</b> {v:.1%}"
-            f"<div style='background:#e5e7eb;border-radius:4px;height:8px;overflow:hidden;'>"
-            f"<div style='width:{min(max(v * 100, 0), 100):.1f}%;background:{VERDICT_COLORS.get(k, '#555')};height:8px;'></div></div></div>"
-            for k, v in probs.items()
+        conf, tau = float(res["confidence"]), float(res["threshold"])
+        meter = (
+            f"<div class='pv-meter'><div class='fill' style='width:{conf * 100:.1f}%;background:{color};'></div>"
+            f"<div class='tick' style='left:calc({tau * 100:.1f}% - 1px);' title='needed to give a verdict'></div></div>"
+            f"<div class='pv-meter-lbl'><span>Confidence <b>{conf:.0%}</b></span>"
+            f"<span>needed for a verdict: {tau:.0%}</span></div>"
         )
-        right_meta = (
-            f"Detected: <b>{LANG_NAMES.get(lang, lang)} ({lang})</b> | "
-            f"Confidence: <b>{res['confidence']:.1%}</b> (tau={res['threshold']:.2f}) | Mode: <code>{res['mode']}</code>"
+        ev0 = res["evidences"][0] if res.get("evidences") else None
+        ev_bit = (f" · judged against <b>{html.escape(LANG_NAMES.get(ev0['lang'], ev0['lang']))}</b> evidence "
+                  f"(relevance {ev0['score']:.2f})") if ev0 else ""
+        meta = f"Detected language: <b>{html.escape(lang_name)}</b>{ev_bit}"
+        rows = "".join(
+            f"<div class='pv-meter-lbl' style='margin-top:6px;'><span>{html.escape(k)}</span><span>{v:.1%}</span></div>"
+            f"<div class='pv-meter' style='height:6px;margin:3px 0 0;'><div class='fill' style='height:6px;width:{v * 100:.1f}%;"
+            f"background:{VERDICT_COLORS.get(k, '#555')};'></div></div>"
+            for k, v in res["probabilities"].items()
         )
+        scores = f"<details class='pv-more'><summary>Show all three scores</summary>{rows}</details>"
+
+    local_note = ""
+    expl = str(res.get("explanation", ""))
+    if lang != "en" and "[EN]" in expl:
+        local_txt = expl.split("[EN]")[0].strip()
+        if local_txt:
+            local_note = (f"<details class='pv-more'><summary>Explanation in {html.escape(lang_name)}</summary>"
+                          f"<div dir='{dir_attr}' class='pv-ev-tr' style='font-size:14px;'>{html.escape(local_txt)}</div></details>")
+
     return (
-        f"<div style='padding:14px;border-radius:10px;border:2px solid {color};background:#ffffff;'>"
-        f"<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;'>"
-        f"<span style='background:{color};color:#fff;padding:5px 12px;border-radius:999px;font-weight:700;'>"
-        f"{html.escape(verdict.upper())}</span>"
-        f"<span style='font-size:13px;color:#374151;'>{right_meta}</span>"
-        f"</div>"
-        f"<div dir='{dir_attr}' style='font-size:15px;margin:8px 0;color:#111827;'><b>Claim:</b> {html.escape(res['claim'])}</div>"
-        f"{body_html}"
-        f"<div dir='{dir_attr}' style='margin-top:10px;padding:8px;background:#f9fafb;border-radius:6px;font-size:13px;white-space:pre-wrap;'>"
-        f"{html.escape(res['explanation'])}</div></div>"
+        f"<div class='pv-wrap'><div class='pv-card pv-verdict' style='border-color:{color};'>"
+        f"<div class='pv-row'><span class='pv-badge' style='background:{color};'>"
+        f"<span>{VERDICT_ICON.get(verdict, '')}</span>{html.escape(_short(verdict))}</span></div>"
+        f"<div dir='{dir_attr}' class='pv-claim'>“{html.escape(res['claim'])}”</div>"
+        f"<div class='pv-sub'>{_plain_sentence(res)}</div>"
+        f"{meter}<div class='pv-meta'>{meta}</div>{scores}{local_note}</div></div>"
     )
 
 
@@ -729,29 +816,71 @@ def _render_evidence_html(
     evidences: list[dict[str, Any]],
     best_score: float | None = None,
     min_score: float = MIN_EVIDENCE_SIMILARITY,
+    source_map: dict[str, str] | None = None,
+    user_lang: str = "en",
 ) -> str:
     if not evidences:
-        best_str = f"{best_score:.3f}" if best_score is not None else "0.000"
-        return (
-            "<div style='padding:14px;border:1px dashed #9ca3af;border-radius:8px;background:#f9fafb;color:#374151;'>"
-            f"<b>No relevant evidence found.</b> No passage in the cross-lingual evidence index reached the "
-            f"minimum similarity threshold (best match: <b>{best_str}</b> &lt; <b>{min_score:.2f}</b>)."
-            "</div>"
-        )
-
+        return ""
+    source_map = source_map or {}
     cards = []
     for idx, ev in enumerate(evidences, start=1):
         dir_ev = "rtl" if ev["lang"] == "ar" else "ltr"
+        text = _clean_snippet(ev["text"])
+        loc = _clean_snippet(ev.get("localized_text", ""))
+        show_tr = bool(loc) and normalize_text(loc) != normalize_text(text)
+        tr_dir = "rtl" if user_lang == "ar" else "ltr"
+        tr_html = (f"<div dir='{tr_dir}' class='pv-ev-tr'>Translated to {html.escape(LANG_NAMES.get(user_lang, user_lang))}: "
+                   f"{html.escape(loc)}</div>") if show_tr else ""
+        used = "<span class='pv-chip used'>Used for the verdict</span>" if idx == 1 else ""
+        score = float(ev["score"])
         cards.append(
-            f"<div style='padding:10px;margin-bottom:8px;border:1px solid #d1d5db;border-radius:8px;background:#fff;'>"
-            f"<div style='font-size:12px;color:#4b5563;margin-bottom:4px;'>"
-            f"<b>#{idx}</b> | Evidence Lang: <code>[{html.escape(ev['lang'])}]</code> | "
-            f"BGE-M3 Cosine Score: <b>{ev['score']:.3f}</b> | ID: <code>{html.escape(ev['doc_id'])}</code></div>"
-            f"<div dir='{dir_ev}' style='font-size:14px;color:#111827;'>{html.escape(ev['text'])}</div>"
-            f"<div style='font-size:12px;color:#374151;margin-top:4px;'><i>Localized:</i> {html.escape(ev['localized_text'])}</div>"
-            f"</div>"
+            f"<div class='pv-card'><div class='pv-row'>{used}"
+            f"<span class='pv-chip'>{html.escape(ev['lang'].upper())} · {html.escape(LANG_NAMES.get(ev['lang'], ev['lang']))}</span>"
+            f"<span class='pv-chip'>{html.escape(_source_label(source_map.get(str(ev.get('doc_id')), '')))}</span>"
+            f"<span class='pv-rel'>relevance <span class='bar'><i style='width:{max(0.0, min(score, 1.0)) * 100:.0f}%'></i></span>"
+            f"<b>{score:.2f}</b></span></div>"
+            f"<div dir='{dir_ev}' class='pv-ev-text'>{html.escape(text)}</div>{tr_html}</div>"
         )
-    return "".join(cards)
+    return f"<div class='pv-wrap'><div class='pv-h'>Evidence found ({len(evidences)})</div>{''.join(cards)}</div>"
+
+
+def _render_stress_html(out: dict[str, Any]) -> str:
+    rows = out["rows"]
+
+    def agree(labels: list[str]) -> int:
+        return max(labels.count(x) for x in set(labels)) if labels else 0
+
+    ours_labels = [r["ours_verdict"] if r["ours_verdict"] == NO_EVIDENCE_LABEL else r["ours_raw_label"] for r in rows]
+    base_labels = [r["b1b_verdict"] for r in rows]
+    n_ours, n_base, n = agree(ours_labels), agree(base_labels), len(rows)
+
+    def summary(title: str, k: int, sub: str) -> str:
+        ok = k == n
+        col = "#1E8449" if ok else "#C0392B"
+        return (f"<div class='pv-card' style='border-color:{col};border-width:2px;'>"
+                f"<div class='pv-lang'>{html.escape(title)}</div>"
+                f"<div class='pv-big' style='color:{col};'>{k}/{n} agree {'✓' if ok else '✗'}</div>"
+                f"<div class='pv-meta'>{html.escape(sub)}</div></div>")
+
+    head = (f"<div class='pv-summary'>{summary('PolyVerity (ours)', n_ours, 'BGE-M3 retrieval + mDeBERTa')}"
+            f"{summary('Keyword baseline (B1b)', n_base, 'BM25 retrieval + TF-IDF classifier')}</div>")
+    cards = []
+    for r, lab in zip(rows, ours_labels):
+        color = VERDICT_COLORS.get(lab, "#34495E")
+        d = "rtl" if r["lang"] == "ar" else "ltr"
+        conf = "" if r["ours_verdict"] == NO_EVIDENCE_LABEL else f" · {float(r['ours_confidence']):.0%}"
+        abst = " (below threshold)" if r["ours_verdict"] == ABSTAIN_LABEL else ""
+        ev_lang = r.get("top_evidence_lang", "none")
+        ev_txt = ("no evidence" if ev_lang == "none" else
+                  f"evidence: {html.escape(LANG_NAMES.get(ev_lang, ev_lang))}, relevance {float(r['top_evidence_score']):.2f}")
+        cards.append(
+            f"<div class='pv-card'><div class='pv-lang'>{html.escape(r['language_name'])}</div>"
+            f"<div dir='{d}' class='pv-ev-text'>{html.escape(r['translated_claim'])}</div>"
+            f"<span class='pv-small-badge' style='background:{color};'>{VERDICT_ICON.get(lab, '')} {html.escape(_short(lab))}{conf}</span>"
+            f"<div class='pv-meta'>{abst.strip()}{' · ' if abst else ''}{ev_txt}</div>"
+            f"<div class='pv-meta'>Baseline says: <b>{html.escape(r['b1b_verdict'])}</b></div></div>"
+        )
+    return f"<div class='pv-wrap'>{head}<div class='pv-h'>Verdict per language</div><div class='pv-grid'>{''.join(cards)}</div></div>"
 
 
 def build_gradio_app(engine: Any) -> Any:
@@ -760,105 +889,86 @@ def build_gradio_app(engine: Any) -> Any:
     preset_titles = [p["title"] for p in CURATED_DEMO_CLAIMS]
     preset_claim_map = {p["title"]: p["claim"] for p in CURATED_DEMO_CLAIMS}
     preset_seed_map = {p["title"]: p["en_seed"] for p in CURATED_DEMO_CLAIMS}
+    corpus = getattr(engine, "corpus_df", None)
+    source_map: dict[str, str] = {}
+    if corpus is not None and "source" in getattr(corpus, "columns", []):
+        source_map = dict(zip(corpus["doc_id"].astype(str), corpus["source"].astype(str)))
 
     def on_select_preset(title: str) -> tuple[str, str]:
         return preset_claim_map.get(title, ""), preset_seed_map.get(title, "")
 
     def run_tab1(claim_text: str, threshold: float, min_ev_score: float) -> tuple[str, str]:
         if not normalize_text(claim_text):
-            return "<p style='color:#c0392b;'>Please enter a claim to verify.</p>", ""
+            return "<div class='pv-wrap'><div class='pv-card'>Type a claim or pick an example first.</div></div>", ""
         res = engine.fact_check(claim_text, threshold=threshold, min_evidence_score=min_ev_score)
         return _render_verdict_html(res), _render_evidence_html(
             res["evidences"],
             best_score=res.get("best_evidence_score"),
             min_score=float(min_ev_score),
+            source_map=source_map,
+            user_lang=res["detected_lang"],
         )
 
-    def run_tab2(en_claim: str, threshold: float, min_ev_score: float) -> tuple[str, pd.DataFrame]:
+    def run_tab2(en_claim: str, threshold: float, min_ev_score: float) -> str:
         if not normalize_text(en_claim):
-            return "<p style='color:#c0392b;'>Please enter an English claim.</p>", pd.DataFrame()
-        out = engine.stress_test_4lang(en_claim, threshold=threshold, min_evidence_score=min_ev_score)
-        ours_badge = "4/4 Languages Consistent ✅" if out["ours_consistent"] else "Cross-Lingual Flip ⚠️"
-        b1b_badge = "4/4 Consistent" if out["b1b_consistent"] else "Flipped Across Scripts ⚠️"
-        banner = (
-            f"<div style='padding:10px;border-radius:8px;background:#f3f4f6;border:1px solid #d1d5db;'>"
-            f"<b>PolyVerity (Ours):</b> {ours_badge} &nbsp;|&nbsp; "
-            f"<b>BM25 + TF-IDF LR (B1b):</b> {b1b_badge}</div>"
-        )
-        df = pd.DataFrame(out["rows"])[
-            [
-                "lang",
-                "language_name",
-                "translated_claim",
-                "ours_verdict",
-                "ours_confidence",
-                "b1b_verdict",
-                "top_evidence_lang",
-                "top_evidence_score",
-            ]
-        ]
-        df["ours_confidence"] = df["ours_confidence"].map(lambda x: f"{x:.1%}")
-        df["top_evidence_score"] = df["top_evidence_score"].map(lambda x: f"{x:.3f}")
-        return banner, df
+            return "<div class='pv-wrap'><div class='pv-card'>Type an English claim first.</div></div>"
+        return _render_stress_html(engine.stress_test_4lang(en_claim, threshold=threshold, min_evidence_score=min_ev_score))
 
-    with gr.Blocks(title="PolyVerity — Cross-Lingual Fact-Checking Engine") as demo:
+    # CSS is injected through an HTML block so it works the same on Gradio 5 and 6.
+    with gr.Blocks(title="PolyVerity — Cross-Lingual Fact-Checking") as demo:
+        gr.HTML(f"<style>{UI_CSS}</style>")
         gr.Markdown(
-            f"# PolyVerity — Cross-Lingual Fact-Checking & Adversarial Evidence Engine (`mode={engine.mode}`)\n"
-            "Supports **English (`en`)**, **Hindi (`hi`, Devanagari)**, **Arabic (`ar`, RTL)**, and **Russian (`ru`, Cyrillic)** "
-            "via translation-free `BAAI/bge-m3` retrieval + calibrated `mDeBERTa-v3` NLI."
+            "# PolyVerity\n"
+            "Fact-check a claim in **English, Hindi, Arabic or Russian**. Evidence is searched across all four "
+            "languages without translating first, and the model says when it is not sure."
         )
         with gr.Tabs():
-            with gr.Tab("Tab 1: Live Fact-Check"):
+            with gr.Tab("Fact-check a claim"):
                 with gr.Row():
-                    preset_dd = gr.Dropdown(
-                        choices=preset_titles,
-                        value=preset_titles[0],
-                        label=f"Curated Demo Presets ({len(CURATED_DEMO_CLAIMS)} Cases)",
-                    )
-                    thresh_slider = gr.Slider(
-                        minimum=0.35,
-                        maximum=0.95,
-                        value=float(engine.default_threshold),
-                        step=0.01,
-                        label="Abstention Confidence Threshold (tau)",
-                    )
-                    min_ev_slider = gr.Slider(
-                        minimum=0.40,
-                        maximum=0.85,
-                        value=float(MIN_EVIDENCE_SIMILARITY),
-                        step=0.01,
-                        label="Min Evidence Similarity (BGE-M3 Cosine)",
-                    )
-                claim_box = gr.Textbox(
-                    lines=3,
-                    value=CURATED_DEMO_CLAIMS[0]["claim"],
-                    label="Enter Factual Claim (en / hi / ar / ru or mixed-script)",
-                )
-                verify_btn = gr.Button("Verify Claim Cross-Lingually", variant="primary")
-                verdict_out = gr.HTML(label="Verdict & Calibrated Confidence")
-                evidence_out = gr.HTML(label="Top-3 Cross-Lingual Evidence Snippets (Deduplicated)")
+                    with gr.Column(scale=3):
+                        claim_box = gr.Textbox(
+                            lines=3,
+                            value=CURATED_DEMO_CLAIMS[0]["claim"],
+                            label="Claim",
+                            placeholder="e.g. Drinking hot water cures COVID-19",
+                        )
+                    with gr.Column(scale=2):
+                        preset_dd = gr.Dropdown(choices=preset_titles, value=preset_titles[0], label="Or try an example")
+                        verify_btn = gr.Button("Check this claim", variant="primary", size="lg")
+                verdict_out = gr.HTML()
+                evidence_out = gr.HTML()
 
-            with gr.Tab("Tab 2: 4-Language Adversarial Stress Test"):
-                en_seed_box = gr.Textbox(
-                    lines=2,
-                    value=CURATED_DEMO_CLAIMS[0]["en_seed"],
-                    label="English Claim (Auto-Translated to hi / ar / ru via NLLB-200)",
+            with gr.Tab("Same claim, 4 languages"):
+                gr.Markdown(
+                    "Type one claim in English. It is translated into Hindi, Arabic and Russian, and each version is "
+                    "checked separately. A good fact-checker gives the **same verdict in every language**."
                 )
-                stress_btn = gr.Button("Run 4-Language Consistency Stress Test", variant="primary")
-                stress_banner = gr.HTML()
-                stress_table = gr.Dataframe(interactive=False, wrap=True)
+                with gr.Row():
+                    en_seed_box = gr.Textbox(lines=2, value=CURATED_DEMO_CLAIMS[0]["en_seed"], label="Claim in English", scale=4)
+                    stress_btn = gr.Button("Run the 4-language test", variant="primary", scale=1)
+                stress_out = gr.HTML()
+
+        with gr.Accordion("Advanced settings", open=False):
+            with gr.Row():
+                thresh_slider = gr.Slider(
+                    minimum=0.35, maximum=0.95, value=float(engine.default_threshold), step=0.01,
+                    label="Confidence needed to give a verdict (tau)",
+                    info="Below this, PolyVerity answers UNVERIFIED instead of guessing.",
+                )
+                min_ev_slider = gr.Slider(
+                    minimum=0.40, maximum=0.85, value=float(MIN_EVIDENCE_SIMILARITY), step=0.01,
+                    label="Minimum evidence relevance",
+                    info="If no evidence is at least this similar, the claim is treated as out of scope.",
+                )
+        gr.Markdown(
+            "<div style='font-size:12px;opacity:.75;margin-top:8px;'>BGE-M3 cross-lingual retrieval · fine-tuned "
+            "mDeBERTa-v3 verifier with temperature-scaled confidence · NLLB-200 translation · runs locally, no APIs</div>"
+        )
 
         preset_dd.change(fn=on_select_preset, inputs=[preset_dd], outputs=[claim_box, en_seed_box])
-        verify_btn.click(
-            fn=run_tab1,
-            inputs=[claim_box, thresh_slider, min_ev_slider],
-            outputs=[verdict_out, evidence_out],
-        )
-        stress_btn.click(
-            fn=run_tab2,
-            inputs=[en_seed_box, thresh_slider, min_ev_slider],
-            outputs=[stress_banner, stress_table],
-        )
+        verify_btn.click(fn=run_tab1, inputs=[claim_box, thresh_slider, min_ev_slider], outputs=[verdict_out, evidence_out])
+        claim_box.submit(fn=run_tab1, inputs=[claim_box, thresh_slider, min_ev_slider], outputs=[verdict_out, evidence_out])
+        stress_btn.click(fn=run_tab2, inputs=[en_seed_box, thresh_slider, min_ev_slider], outputs=[stress_out])
 
     return demo
 

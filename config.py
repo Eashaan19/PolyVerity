@@ -305,7 +305,7 @@ def get_precision_flags() -> dict[str, bool]:
 
         if not torch.cuda.is_available():
             return {"bf16": False, "fp16": False}
-        bf16 = bool(torch.cuda.is_bf16_supported())
+        bf16 = torch.cuda.get_device_capability(0)[0] >= 8
         return {"bf16": bf16, "fp16": not bf16}
     except ImportError:
         return {"bf16": False, "fp16": False}
