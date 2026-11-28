@@ -44,13 +44,26 @@ All scripts enforce a strict 8-column Parquet contract (`id, group_id, lang, cla
 - **Selective Abstention (`results/abstention_evaluation.csv`, $\tau = 0.77$):** Routing low-confidence claims to `"Unverified / Low Confidence"` lifts selective accuracy from **`56.21%` $\to$ `75.74%`** (Macro-F1 **`0.7303`** at `27.03%` coverage).
 - **4-Language Consistency (`results/consistency_summary.csv`, `n = 500` aligned groups):** Simultaneous `en`/`hi`/`ar`/`ru` agreement rises **5.2×** over lexical `B1b` (`7.8%` $\to$ **`40.4%`** for `Ours` `joined3`, **`41.3%`** `top1`, **`48.2%`** `best3`).
 
-### 4. PolyVerity V2 Accuracy Upgrade (`07_upgrade_pipeline_v2.py`)
+### 4. PolyVerity V2 Accuracy Upgrade (`07_upgrade_pipeline_v2.py`, Verified Full Test `n = 21,347`)
 
 Directly targeting the bottlenecks diagnosed in `results/failures.csv` and `results/per_class_metrics.csv`, **`07_upgrade_pipeline_v2.py`** implements a non-destructive V2 upgrade (all V1 checkpoints and metrics remain preserved for side-by-side iterative progression):
 
-1. **Hybrid RRF + Multilingual Cross-Encoder Reranking:** Fuses `BGE-M3` dense top-20 and vectorized `FastBM25Scorer` top-20 via Reciprocal Rank Fusion (`k = 60`), then reranks the top-15 candidates with **`BAAI/bge-reranker-v2-m3`** to directly attack the `61.4%` `retrieval_miss` bottleneck.
-2. **NLI-Pretrained Backbone (`MoritzLaurer/mDeBERTa-v3-base-mnli-xnli`):** Permutes the MNLI/XNLI classification head `[entailment, neutral, contradiction]` $\to$ `[Supports, Refutes, Not Enough Info]` (`permute_mnli_head_to_polyverity`), then runs a **2-stage curriculum** (Stage 1: `15k/lang` XNLI + `20%` retrieval hard-negative `NEI` pairs + optional FEVER; Stage 2: cleaned `top1` X-FACT with `3×` `Supports` upsampling + replay, inverse-frequency class weights, and `0.05` label smoothing) $\to$ `models/mdeberta_v2_best/`.
-3. **Per-Language Calibration & Reranker-Weighted Pooling:** Fits per-language LBFGS temperatures (`en`/`hi`/`ar`/`ru` in `models/temperature_v2.json`), compares `top1`, `weighted_top3`, and recalibrated `best3_recal`, and auto-selects the highest validation Macro-F1 mode with ECE $\le 0.11$. `05_gradio_demo.py` automatically detects and loads V2 + cross-encoder reranker when present, falling back seamlessly to V1 otherwise.
+1. **Hybrid RRF + Blended Cross-Encoder Reranking (`BAAI/bge-reranker-v2-m3`):** Fuses `BGE-M3` dense top-20 and vectorized `FastBM25Scorer` top-20 via Reciprocal Rank Fusion (`k = 60`), scores the top-15 with `BAAI/bge-reranker-v2-m3`, and tunes a dense+reranker blend on validation — improving **XNLI Recall@1 (`55.45%` $\to$ `57.50%`, `+2.05` pts)**, **XNLI Recall@5 (`67.76%` $\to$ `69.68%`, `+1.92` pts)**, and **X-FACT Recall@1/5 (`89.80%/95.25%` $\to$ `90.87%/95.71%`)**.
+2. **NLI-Pretrained Backbone (`MoritzLaurer/mDeBERTa-v3-base-mnli-xnli`) with Standard `(evidence, claim)` Pair Order & 2-Stage Curriculum:** Dynamically permutes the classifier head (`[ent_idx, con_idx, neu_idx]` $\to$ `[0: Supports, 1: Refutes, 2: Not Enough Info]`) and runs Stage 1 (`15k/lang` XNLI with **25% label-exact cross-script premise pairing** + **5% gold-verified retrieval hard-negative NEI** + FEVER) followed by Stage 2 (cleaned `top1` X-FACT with **3× `Supports` upsampling** + replay, inverse-frequency weights, and `0.05` label smoothing) $\to$ `models/mdeberta_v2_best/`.
+3. **Per-Language Calibration (`en/hi/ar/ru`, $T \approx 2.02\text{--}2.10$) & Simple "Decisive Top-5" Aggregation:** Scores all Top-5 blended passages and picks the strongest non-NEI stance (`max_k w_k * P_k(Supports)` vs `Refutes`) if it clears validation-tuned $\gamma = 0.30$ (else `Not Enough Info`) — rescuing rank 2–5 retrieval hits with zero ML meta-models.
+
+| Stage (`results/v2_improvement_progression.csv`, `n = 21,347`) | Overall Acc | Overall F1 | XNLI F1 | X-FACT F1 | 15-Bin ECE | Sel. Acc @ $\tau$ (Cov.) | 4-Lang Cons. |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1. V1 Dense joined3` | 0.5584 | 0.5520 | 0.5479 | 0.3634 | 0.1053 | 0.7501 (27.0%) | 40.66% |
+| `2. V1 Dense top1` | 0.5761 | 0.5735 | 0.5739 | **0.4398** | 0.1147 | 0.7336 (36.2%) | 42.22% |
+| `3. V1 + Blended Rerank top1` | 0.5798 | 0.5756 | 0.5757 | 0.4384 | 0.1107 | 0.7368 (35.8%) | 42.55% |
+| `Diag: Zero-Shot NLI` *(off-the-shelf, no V2 fine-tuning)* | 0.6172 | 0.6030 | 0.6331 | 0.1661 | 0.0969 | 0.7194 (57.4%) | 51.76% |
+| `4. V2 Dense top1` | 0.6218 | 0.6176 | 0.6195 | 0.4286 | 0.0676 | 0.7675 (33.2%) | 55.49% |
+| `5. V2 + Blended top1` | 0.6256 | 0.6185 | 0.6204 | 0.4211 | 0.0643 | **0.7708** (33.7%) | 56.13% |
+| `6. V2 + Blended weighted3` | 0.6173 | 0.6075 | 0.6087 | 0.4203 | 0.0353 | 0.7498 (38.8%) | **63.71%** |
+| **`7. V2 + Blended decisive_top5 (g=0.30)`** | **0.6711** | **0.6693** | **0.6790** | 0.3722 | 0.0554 | 0.7426 (**70.7%**) | 55.51% |
+| **`8. Calibrated V1+V2 Ensemble (0.80)`** | **0.6711** | **0.6696** | **0.6791** | 0.3957 | **0.0332** | 0.7543 (66.1%) | 55.25% |
+| `Diag: V2 Oracle Gold` *(vs V1 Oracle `0.7008` F1)* | 0.7884 | 0.7893 | 0.8080 | 0.4146 | 0.0931 | **0.9650** (37.5%) | 64.15% |
 
 ---
 
