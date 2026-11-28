@@ -6,6 +6,7 @@ import argparse
 import csv
 import io
 import json
+import re
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from config import (
     LABEL_ID2STR,
     LANGS,
     SEED,
+    UNIFIED_COLUMNS,
     XFACT_TARGET_LANGS,
     XNLI_LABEL_MAP,
     XNLI_SAVE_TRAIN_PER_LANG,
@@ -32,16 +34,19 @@ from config import (
     validate_unified_df,
 )
 
+XFACT_REPO_ID = "utahnlp/x-fact"
+XFACT_PARQUET_REVISION = "refs/convert/parquet"
+
 GITHUB_TSV_BASES = [
-    "https://raw.githubusercontent.com/utahnlp/x-fact/master/data/x-fact",
     "https://raw.githubusercontent.com/utahnlp/x-fact/master/data",
-    "https://raw.githubusercontent.com/utahnlp/x-fact/main/data/x-fact",
+    "https://raw.githubusercontent.com/utahnlp/x-fact/master/data/x-fact",
     "https://raw.githubusercontent.com/utahnlp/x-fact/main/data",
+    "https://raw.githubusercontent.com/utahnlp/x-fact/main/data/x-fact",
 ]
 
 XFACT_RAW_FILES = {
     "train": "train.all.tsv",
-    "validation": "dev.all.tsv",
+    "dev": "dev.all.tsv",
     "test": "test.all.tsv",
     "ood": "ood.tsv",
     "zeroshot": "zeroshot.tsv",
@@ -49,7 +54,7 @@ XFACT_RAW_FILES = {
 
 
 # ---------------------------------------------------------------------------
-# Resilient utahnlp/x-fact Loader (Parquet Revision + GitHub TSV Fallback)
+# Resilient utahnlp/x-fact Loader (Dynamic HF Parquet Discovery + GitHub TSV)
 # ---------------------------------------------------------------------------
 def _extract_xfact_evidences(row: dict[str, Any]) -> list[str]:
     snippets: list[str] = []
@@ -60,41 +65,97 @@ def _extract_xfact_evidences(row: dict[str, Any]) -> list[str]:
     return snippets
 
 
+def _extract_parquet_label_names(parquet_path: str | Path) -> list[str] | None:
+    """Extract ClassLabel names from Hugging Face Parquet footer metadata if present."""
+    try:
+        import pyarrow.parquet as pq
+
+        schema = pq.read_schema(parquet_path)
+        if not schema.metadata or b"huggingface" not in schema.metadata:
+            return None
+        hf_meta = json.loads(schema.metadata[b"huggingface"].decode("utf-8"))
+        features = hf_meta.get("info", {}).get("features", {})
+        label_feat = features.get("label", {})
+        if isinstance(label_feat, dict):
+            names = label_feat.get("names")
+            if isinstance(names, list) and names:
+                return [str(n) for n in names]
+            cls_lbl = label_feat.get("class_label")
+            if isinstance(cls_lbl, dict) and isinstance(cls_lbl.get("names"), list) and cls_lbl["names"]:
+                return [str(n) for n in cls_lbl["names"]]
+    except Exception:
+        return None
+    return None
+
+
 def _load_xfact_from_parquet() -> tuple[dict[str, pd.DataFrame], dict[str, list[str] | None]]:
-    """Load utahnlp/x-fact from Hugging Face refs/convert/parquet without legacy .py scripts."""
-    from datasets import load_dataset
+    """Dynamically discover and read utahnlp/x-fact Parquet splits on refs/convert/parquet."""
+    from huggingface_hub import HfApi, hf_hub_download
+
+    repo_files = sorted(
+        HfApi().list_repo_files(
+            XFACT_REPO_ID,
+            repo_type="dataset",
+            revision=XFACT_PARQUET_REVISION,
+        )
+    )
+
+    split_files: dict[str, list[tuple[str, str | None]]] = {}
+    all_lang_pat = re.compile(r"^all_languages/([^/]+)/[^/]+\.parquet$")
+    for repo_path in repo_files:
+        m = all_lang_pat.match(repo_path)
+        if m:
+            split_name = m.group(1)
+            split_files.setdefault(split_name, []).append((repo_path, None))
+
+    lang_pattern = "|".join(re.escape(lg) for lg in XFACT_TARGET_LANGS)
+    per_lang_pat = re.compile(rf"^({lang_pattern})/([^/]+)/[^/]+\.parquet$")
+
+    if split_files:
+        if not any(k.lower() in ("dev", "validation", "val") for k in split_files):
+            for repo_path in repo_files:
+                m = per_lang_pat.match(repo_path)
+                if m and m.group(2).lower() in ("dev", "validation"):
+                    split_files.setdefault(m.group(2), []).append((repo_path, m.group(1)))
+    else:
+        for repo_path in repo_files:
+            m = per_lang_pat.match(repo_path)
+            if m:
+                lang_code, split_name = m.group(1), m.group(2)
+                split_files.setdefault(split_name, []).append((repo_path, lang_code))
+
+    if not split_files:
+        raise RuntimeError("No matching X-FACT Parquet files discovered on Hugging Face.")
 
     split_dfs: dict[str, pd.DataFrame] = {}
     label_names: dict[str, list[str] | None] = {}
 
-    # Method 1: HF datasets revision="refs/convert/parquet"
-    try:
-        ds_dict = load_dataset("utahnlp/x-fact", "all_languages", revision="refs/convert/parquet")
-        for split_name, ds in ds_dict.items():
-            feat = ds.features.get("label")
-            label_names[split_name] = list(feat.names) if hasattr(feat, "names") else None
-            split_dfs[split_name] = ds.to_pandas()
-        if split_dfs:
-            print(f"[X-FACT] Loaded via HF refs/convert/parquet: {list(split_dfs.keys())}")
-            return split_dfs, label_names
-    except Exception as exc:
-        print(f"[X-FACT] Primary HF Parquet revision call failed ({exc}); trying direct parquet glob...")
+    for split_name, entries in split_files.items():
+        frames: list[pd.DataFrame] = []
+        split_label_names: list[str] | None = None
+        for repo_path, fallback_lang in entries:
+            local_path = hf_hub_download(
+                repo_id=XFACT_REPO_ID,
+                filename=repo_path,
+                repo_type="dataset",
+                revision=XFACT_PARQUET_REVISION,
+            )
+            if split_label_names is None:
+                split_label_names = _extract_parquet_label_names(local_path)
+            df_part = pd.read_parquet(local_path)
+            if fallback_lang is not None and "language" not in df_part.columns and "lang" not in df_part.columns:
+                df_part["language"] = fallback_lang
+            frames.append(df_part)
 
-    # Method 2: Direct parquet builder over hf:// URI
-    candidate_splits = ["train", "validation", "test", "ood", "zeroshot"]
-    for split_name in candidate_splits:
-        uri = f"hf://datasets/utahnlp/x-fact@refs/convert/parquet/all_languages/{split_name}/*.parquet"
-        try:
-            ds = load_dataset("parquet", data_files=uri, split="train")
-            feat = ds.features.get("label")
-            label_names[split_name] = list(feat.names) if hasattr(feat, "names") else None
-            split_dfs[split_name] = ds.to_pandas()
-        except Exception:
-            continue
+        combined = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0].reset_index(drop=True)
+        if "label" in combined.columns and pd.api.types.is_integer_dtype(combined["label"]) and split_label_names is None:
+            raise RuntimeError(
+                f"Split '{split_name}' has integer ClassLabel values without Hugging Face feature metadata."
+            )
+        split_dfs[split_name] = combined
+        label_names[split_name] = split_label_names
 
-    if not split_dfs:
-        raise RuntimeError("Could not load utahnlp/x-fact from Hugging Face Parquet branch.")
-    print(f"[X-FACT] Loaded via direct hf:// parquet glob: {list(split_dfs.keys())}")
+    print(f"[X-FACT] Discovered & loaded HF Parquet splits: {list(split_dfs.keys())}")
     return split_dfs, label_names
 
 
@@ -143,6 +204,57 @@ def _load_xfact_from_github_tsv() -> tuple[dict[str, pd.DataFrame], dict[str, li
     return split_dfs, label_names
 
 
+def _map_xfact_split(raw_split_name: str) -> tuple[str, str]:
+    """Map discovered X-FACT split name to (unified_split, source_tag)."""
+    s = raw_split_name.strip().lower()
+    if s == "train":
+        return "train", "xfact"
+    if s in ("dev", "validation", "val"):
+        return "val", "xfact"
+    if s in ("test", "test_in_domain", "in_domain", "alpha1"):
+        return "test", "xfact"
+    if s == "ood":
+        return "test", "xfact_ood"
+    if s == "zeroshot":
+        return "test", "xfact_zeroshot"
+    print(f"[WARN] [X-FACT] Unrecognized split '{raw_split_name}'; mapping to 'test'")
+    return "test", f"xfact_{s}"
+
+
+def _stratified_val_split_from_train(
+    xf_train: pd.DataFrame,
+    val_frac: float = 0.10,
+    seed: int = SEED,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Stratify-split val_frac of xfact_train into xfact_val grouped by (lang, label)."""
+    if len(xf_train) < 2:
+        return (
+            pd.DataFrame(columns=UNIFIED_COLUMNS),
+            pd.DataFrame(columns=UNIFIED_COLUMNS),
+        )
+
+    rng = np.random.default_rng(seed)
+    val_indices: list[Any] = []
+    for _, grp in xf_train.groupby(["lang", "label"], sort=True):
+        grp_idx = grp.index.to_numpy()
+        if len(grp_idx) < 2:
+            continue
+        n_val = min(len(grp_idx) - 1, max(1, int(round(len(grp_idx) * val_frac))))
+        chosen = rng.choice(grp_idx, size=n_val, replace=False)
+        val_indices.extend(chosen.tolist())
+
+    if not val_indices:
+        n_val = max(1, int(round(len(xf_train) * val_frac)))
+        val_indices = rng.choice(xf_train.index.to_numpy(), size=n_val, replace=False).tolist()
+
+    val_idx_sorted = sorted(val_indices)
+    xf_val = xf_train.loc[val_idx_sorted].copy().reset_index(drop=True)
+    xf_val["split"] = "val"
+    xf_train_rem = xf_train.drop(index=val_idx_sorted).copy().reset_index(drop=True)
+
+    return xf_train_rem[UNIFIED_COLUMNS], xf_val[UNIFIED_COLUMNS]
+
+
 def load_and_process_xfact() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, Any], dict[str, list[str]]]:
     """Load X-FACT for hi/ar/ru, inspect split coverage, and build unified train/val/test DataFrames."""
     try:
@@ -151,18 +263,23 @@ def load_and_process_xfact() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, 
         print(f"[X-FACT] Parquet loading failed ({exc}); falling back to official GitHub TSVs...")
         raw_splits, label_names_map = _load_xfact_from_github_tsv()
 
-    # Inspect columns & per-language coverage across every split
+    # Inspect columns & per-language coverage across every discovered split
     first_df = next(iter(raw_splits.values()))
+    print(f"[X-FACT] Discovered splits ({len(raw_splits)}): {list(raw_splits.keys())}")
     print(f"[X-FACT] Columns: {list(first_df.columns)}")
     lang_col = "language" if "language" in first_df.columns else "lang"
 
     coverage: dict[str, dict[str, int]] = {lang: {} for lang in XFACT_TARGET_LANGS}
     for split_name, df in raw_splits.items():
         if lang_col not in df.columns:
+            print(f"  - split '{split_name}': total={len(df)} (no language column)")
             continue
         counts = df[lang_col].astype(str).str.strip().value_counts().to_dict()
-        for lang in XFACT_TARGET_LANGS:
-            coverage[lang][split_name] = int(counts.get(lang, 0))
+        lang_counts = {lang: int(counts.get(lang, 0)) for lang in XFACT_TARGET_LANGS}
+        for lang, cnt in lang_counts.items():
+            coverage[lang][split_name] = cnt
+        counts_str = ", ".join(f"{lang}={cnt}" for lang, cnt in lang_counts.items())
+        print(f"  - split '{split_name}': total={len(df)} | {counts_str}")
 
     print("\n[X-FACT] Per-Language Split Coverage:")
     cov_df = pd.DataFrame(coverage).T.fillna(0).astype(int)
@@ -178,23 +295,10 @@ def load_and_process_xfact() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, 
     gold_evidences_by_id: dict[str, list[str]] = {}
 
     # Normalize split routing:
-    # train -> train; validation/dev -> val; test/ood/zeroshot -> test
+    # train -> train; dev/validation -> val; test/test_in_domain/ood/zeroshot -> test
     for raw_split_name, df in raw_splits.items():
         feat_names = label_names_map.get(raw_split_name)
-        target_split = (
-            "train"
-            if raw_split_name == "train"
-            else "val"
-            if raw_split_name in ("validation", "dev")
-            else "test"
-        )
-        source_tag = (
-            "xfact_zeroshot"
-            if raw_split_name == "zeroshot"
-            else "xfact_ood"
-            if raw_split_name == "ood"
-            else "xfact"
-        )
+        target_split, source_tag = _map_xfact_split(raw_split_name)
 
         sub = df[df[lang_col].astype(str).str.strip().isin(XFACT_TARGET_LANGS)].copy()
         for row_idx, (_, rec) in enumerate(sub.iterrows()):
@@ -230,16 +334,35 @@ def load_and_process_xfact() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, 
                 }
             )
 
-    xf_train = pd.DataFrame(rows_by_split["train"])
-    xf_val = pd.DataFrame(rows_by_split["val"])
-    xf_test = pd.DataFrame(rows_by_split["test"])
+    xf_train = pd.DataFrame(rows_by_split["train"], columns=UNIFIED_COLUMNS)
+    xf_val = pd.DataFrame(rows_by_split["val"], columns=UNIFIED_COLUMNS)
+    xf_test = pd.DataFrame(rows_by_split["test"], columns=UNIFIED_COLUMNS)
+
+    if len(xf_train) == 0:
+        raise AssertionError("[X-FACT] xfact_train is empty after loading.")
+
+    val_from_train_split = False
+    if len(xf_val) == 0:
+        print(
+            "[WARN] [X-FACT] dev/validation split missing or empty in source; "
+            "stratify-splitting 10% of xfact_train into xfact_val..."
+        )
+        xf_train, xf_val = _stratified_val_split_from_train(xf_train, val_frac=0.10, seed=SEED)
+        val_from_train_split = True
+
+    assert len(xf_train) > 0, "[X-FACT] xfact_train must be non-empty after loading."
+    assert len(xf_val) > 0, "[X-FACT] xfact_val must be non-empty after loading."
+    assert len(xf_test) > 0, "[X-FACT] xfact_test must be non-empty after loading."
 
     for split_lbl, frame in [("xfact_train", xf_train), ("xfact_val", xf_val), ("xfact_test", xf_test)]:
         validate_unified_df(frame, name=split_lbl)
+    assert_no_split_leakage(xf_train, xf_val, xf_test)
 
     meta = {
+        "xfact_discovered_splits": list(raw_splits.keys()),
         "xfact_coverage": coverage,
         "xfact_eval_only_langs": eval_only_langs,
+        "xfact_val_stratified_from_train": val_from_train_split,
     }
     return xf_train, xf_val, xf_test, meta, gold_evidences_by_id
 
@@ -305,7 +428,7 @@ def load_and_process_xnli() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
                     }
                 )
 
-        df_out = pd.DataFrame(records)
+        df_out = pd.DataFrame(records, columns=UNIFIED_COLUMNS)
         validate_unified_df(df_out, name=f"xnli_{unified_split}")
         split_frames[unified_split] = df_out
 
@@ -384,9 +507,9 @@ def build_corpus_and_gold_maps(
                 }
             )
 
-    corpus_df = pd.DataFrame(corpus_rows)
-    xnli_gold_df = pd.DataFrame(xnli_gold_rows)
-    xfact_gold_df = pd.DataFrame(xfact_gold_rows)
+    corpus_df = pd.DataFrame(corpus_rows, columns=["doc_id", "lang", "text", "source"])
+    xnli_gold_df = pd.DataFrame(xnli_gold_rows, columns=["id", "group_id", "lang", "split", "gold_doc_id"])
+    xfact_gold_df = pd.DataFrame(xfact_gold_rows, columns=["id", "lang", "split", "gold_doc_ids"])
     print(f"[CORPUS] Deduplicated corpus size: {len(corpus_df):,} documents")
     print(f"[CORPUS] Breakdown by lang & source:\n{corpus_df.groupby(['source', 'lang']).size()}")
     return corpus_df, xnli_gold_df, xfact_gold_df

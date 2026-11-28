@@ -5,8 +5,10 @@ from __future__ import annotations
 import importlib.util
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -171,6 +173,111 @@ class TestPolyVeritySmoke(unittest.TestCase):
             res = stub.fact_check("WHO ने कहा गर्म पानी पीने से COVID ठीक होता है", threshold=0.95)
             self.assertEqual(res["detected_lang"], "hi")
             self.assertEqual(res["verdict"], config.ABSTAIN_LABEL)
+
+    def test_xfact_dynamic_discovery_and_empty_val_fallback(self) -> None:
+        setup_mod = _load_module("01_setup_and_data.py")
+
+        # 1) Empty DataFrame constructed with UNIFIED_COLUMNS keeps exact 8-column schema
+        empty_df = pd.DataFrame([], columns=config.UNIFIED_COLUMNS)
+        self.assertEqual(list(empty_df.columns), config.UNIFIED_COLUMNS)
+
+        label_names = [
+            "true",
+            "mostly true",
+            "partly true/misleading",
+            "mostly false",
+            "false",
+            "complicated/hard to categorize",
+            "other",
+        ]
+
+        def _make_raw_rows(lang: str, n: int, split_tag: str, use_int_labels: bool = True) -> pd.DataFrame:
+            rows = []
+            for i in range(n):
+                lbl = (i % 7) if use_int_labels else label_names[i % 7]
+                rows.append(
+                    {
+                        "language": lang,
+                        "claim": f"Claim {split_tag} {lang} #{i}",
+                        "evidence_1": f"Evidence {split_tag} {lang} #{i}",
+                        "label": lbl,
+                    }
+                )
+            return pd.DataFrame(rows)
+
+        def _run_mocked(repo_files: list[str], parquet_tables: dict[str, pd.DataFrame], use_int_labels: bool = True):
+            class FakeHfApi:
+                def list_repo_files(self, repo_id: str, repo_type: str = "dataset", revision: str | None = None):
+                    assert repo_id == setup_mod.XFACT_REPO_ID
+                    assert repo_type == "dataset"
+                    assert revision == setup_mod.XFACT_PARQUET_REVISION
+                    return repo_files
+
+            def fake_hf_hub_download(repo_id: str, filename: str, repo_type: str = "dataset", revision: str | None = None):
+                return filename
+
+            fake_hf = types.SimpleNamespace(HfApi=FakeHfApi, hf_hub_download=fake_hf_hub_download)
+            lbl_meta = label_names if use_int_labels else None
+
+            with (
+                mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}),
+                mock.patch.object(setup_mod, "_extract_parquet_label_names", return_value=lbl_meta),
+                mock.patch.object(pd, "read_parquet", side_effect=lambda p: parquet_tables[str(p)].copy()),
+            ):
+                return setup_mod.load_and_process_xfact()
+
+        # 2) Primary all_languages/<split>/*.parquet discovery (including dev + test_in_domain + ood + zeroshot)
+        tables_primary = {
+            "all_languages/train/0000.parquet": pd.concat(
+                [_make_raw_rows("hi", 10, "tr"), _make_raw_rows("ar", 10, "tr")], ignore_index=True
+            ),
+            "all_languages/dev/0000.parquet": pd.concat(
+                [_make_raw_rows("hi", 3, "dev"), _make_raw_rows("ar", 3, "dev")], ignore_index=True
+            ),
+            "all_languages/test_in_domain/0000.parquet": _make_raw_rows("hi", 4, "tid"),
+            "all_languages/ood/0000.parquet": _make_raw_rows("ar", 4, "ood"),
+            "all_languages/zeroshot/0000.parquet": _make_raw_rows("ru", 5, "zs"),
+        }
+        xf_tr, xf_va, xf_te, meta, _ = _run_mocked(list(tables_primary.keys()), tables_primary)
+        self.assertEqual(len(xf_tr), 20)
+        self.assertEqual(len(xf_va), 6)
+        self.assertEqual(len(xf_te), 13)
+        self.assertEqual(meta["xfact_eval_only_langs"], ["ru"])
+        self.assertFalse(meta["xfact_val_stratified_from_train"])
+        self.assertNotIn("ru", set(xf_tr["lang"]))
+        self.assertNotIn("ru", set(xf_va["lang"]))
+
+        # 3) Per-language <lang>/<split>/*.parquet fallback when all_languages/ is absent
+        tables_per_lang = {
+            "hi/train/0000.parquet": _make_raw_rows("hi", 6, "tr").drop(columns=["language"]),
+            "ar/train/0000.parquet": _make_raw_rows("ar", 6, "tr").drop(columns=["language"]),
+            "hi/validation/0000.parquet": _make_raw_rows("hi", 2, "val").drop(columns=["language"]),
+            "ru/zeroshot/0000.parquet": _make_raw_rows("ru", 3, "zs").drop(columns=["language"]),
+        }
+        xf_tr2, xf_va2, xf_te2, meta2, _ = _run_mocked(list(tables_per_lang.keys()), tables_per_lang)
+        self.assertEqual(len(xf_tr2), 12)
+        self.assertEqual(len(xf_va2), 2)
+        self.assertEqual(len(xf_te2), 3)
+        self.assertFalse(meta2["xfact_val_stratified_from_train"])
+
+        # 4) Missing dev/validation triggers stratified 10% xfact_val fallback with zero leakage
+        tables_no_dev = {
+            "all_languages/train/0000.parquet": pd.concat(
+                [_make_raw_rows("hi", 20, "tr"), _make_raw_rows("ar", 20, "tr")], ignore_index=True
+            ),
+            "all_languages/test/0000.parquet": _make_raw_rows("hi", 5, "te"),
+            "all_languages/zeroshot/0000.parquet": _make_raw_rows("ru", 5, "zs"),
+        }
+        xf_tr3, xf_va3, xf_te3, meta3, _ = _run_mocked(list(tables_no_dev.keys()), tables_no_dev)
+        self.assertTrue(meta3["xfact_val_stratified_from_train"])
+        self.assertGreater(len(xf_va3), 0)
+        self.assertEqual(len(xf_tr3) + len(xf_va3), 40)
+        self.assertEqual(list(xf_va3.columns), config.UNIFIED_COLUMNS)
+        self.assertTrue((xf_va3["split"] == "val").all())
+        config.validate_unified_df(xf_tr3, name="xf_tr3")
+        config.validate_unified_df(xf_va3, name="xf_va3")
+        config.validate_unified_df(xf_te3, name="xf_te3")
+        config.assert_no_split_leakage(xf_tr3, xf_va3, xf_te3)
 
 
 if __name__ == "__main__":
