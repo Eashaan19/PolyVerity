@@ -972,6 +972,7 @@ def select_diverse_evidences(
             selected_vecs.append(cand_vec)
         selected.append(
             {
+                "index": idx_int,
                 "doc_id": did,
                 "lang": ev_lang,
                 "score": score_val,

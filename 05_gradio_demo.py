@@ -803,7 +803,7 @@ class LivePolyVerityEngine:
         for cand in raw_selected:
             txt = cand["text"]
             ev_lang = cand["lang"]
-            idx_c = int(cand["index"])
+            idx_c = int(cand.get("index", self.doc_id_to_idx.get(str(cand["doc_id"]), -1)))
             d_sc = float(dense_lookup.get(idx_c, best_dense_score))
             r_sc = rerank_map.get(idx_c)
             disp_sc = float(min(1.0, max(d_sc, r_sc if r_sc is not None else d_sc)))
