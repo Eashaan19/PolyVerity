@@ -1,0 +1,46 @@
+# Python / Virtualenvs / Caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ipynb_checkpoints/
+.mypy_cache/
+.ruff_cache/
+
+# Heavy Data, Indices, Baselines, Models & Translation Caches
+data/
+index/
+baselines/
+retrieved/
+models/
+translations/
+gradio_cached_examples/
+
+# Large Binary & Serialization Artifacts
+*.parquet
+*.faiss
+*.npy
+*.npz
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.joblib
+*.pkl
+*.onnx
+
+# Office Lock Files & OS Artifacts
+~$*.docx
+~$*.xlsx
+.DS_Store
+Thumbs.db
+
+# Keep Lightweight Evaluation Outputs & Demo Cache in results/
+!results/
+!results/.gitkeep
+!results/*.csv
+!results/*.png
+!results/*.json

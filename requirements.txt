@@ -1,0 +1,26 @@
+# PolyVerity Dependencies (Google Colab Pro L4 / T4 + Local CPU Safe)
+# NOTE: Do NOT force-reinstall or downgrade torch on Google Colab (Colab includes CUDA-enabled torch).
+# NOTE: Do NOT install FlagEmbedding (uses sentence-transformers for BAAI/bge-m3 to avoid dependency conflicts).
+# If installing locally outside Colab without torch, install PyTorch first:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu   (or your CUDA wheel)
+
+transformers>=4.46.0,<6.0.0
+datasets>=3.0.0,<5.0.0
+accelerate>=1.0.0
+sentence-transformers>=3.2.0,<6.0.0
+faiss-cpu>=1.8.0
+rank-bm25>=0.2.2
+scikit-learn>=1.5.0
+scipy>=1.13.0
+pandas>=2.2.0
+pyarrow>=17.0.0
+numpy>=1.26.0
+matplotlib>=3.9.0
+seaborn>=0.13.2
+gradio>=5.0.0,<7.0.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+tiktoken>=0.7.0
+joblib>=1.4.0
+tqdm>=4.66.0
+pytest>=8.0.0

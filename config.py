@@ -1,0 +1,798 @@
+"""Shared configuration, schema contracts, calibration math, script detection, and NLLB helper for PolyVerity."""
+
+from __future__ import annotations
+
+import gc
+import hashlib
+import json
+import os
+import random
+import re
+import unicodedata
+from pathlib import Path
+from typing import Any, Callable, Iterable, Sequence
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import minimize
+
+# ---------------------------------------------------------------------------
+# Core Project Constants
+# ---------------------------------------------------------------------------
+PROJECT_NAME = "PolyVerity"
+SEED = 42
+
+LANGS: list[str] = ["en", "hi", "ar", "ru"]
+XFACT_TARGET_LANGS: list[str] = ["hi", "ar", "ru"]
+LANG_NAMES: dict[str, str] = {
+    "en": "English",
+    "hi": "Hindi",
+    "ar": "Arabic",
+    "ru": "Russian",
+}
+NLLB_LANG_CODES: dict[str, str] = {
+    "en": "eng_Latn",
+    "hi": "hin_Deva",
+    "ar": "arb_Arab",
+    "ru": "rus_Cyrl",
+}
+
+# Strict Unified 8-Column Parquet Contract
+UNIFIED_COLUMNS: list[str] = [
+    "id",
+    "group_id",
+    "lang",
+    "claim",
+    "evidence",
+    "label",
+    "source",
+    "split",
+]
+
+# Unified 3-Class Mapping
+LABEL_ID2STR: dict[int, str] = {
+    0: "Supports",
+    1: "Refutes",
+    2: "Not Enough Info",
+}
+LABEL_STR2ID: dict[str, int] = {v: k for k, v in LABEL_ID2STR.items()}
+ABSTAIN_LABEL = "Unverified / Low Confidence"
+VALID_LABELS: set[int] = {0, 1, 2}
+
+# facebook/xnli integer labels: 0=entailment, 1=neutral, 2=contradiction
+XNLI_LABEL_MAP: dict[int, int] = {
+    0: 0,  # entailment -> Supports
+    1: 2,  # neutral -> Not Enough Info
+    2: 1,  # contradiction -> Refutes
+}
+
+# utahnlp/x-fact 7-class string labels (normalized lowercase)
+XFACT_LABEL_MAP: dict[str, int] = {
+    "true": 0,
+    "mostly true": 0,
+    "false": 1,
+    "mostly false": 1,
+    "partly true/misleading": 2,
+    "partly true": 2,
+    "complicated/hard to categorize": 2,
+    "complicated/hard to categorise": 2,
+    "complicated": 2,
+    "hard to categorize": 2,
+    "other": 2,
+    "unverifiable": 2,
+}
+
+# Models & Training Hyperparameters
+BGE_MODEL_NAME = "BAAI/bge-m3"
+VERIFIER_MODEL_NAME = "microsoft/mdeberta-v3-base"
+FALLBACK_VERIFIER_MODEL_NAME = "xlm-roberta-base"
+NLLB_MODEL_NAME = "facebook/nllb-200-distilled-600M"
+
+MAX_BGE_LEN = 512
+MAX_VERIFIER_LEN = 256
+
+# Data Balance & Cost Controls
+XNLI_SAVE_TRAIN_PER_LANG = 20_000
+XNLI_TRAIN_PER_LANG = 5_000  # Default balanced mix: 20k XNLI + ~3k X-FACT train
+TWO_STAGE_TRAINING = False
+TRANSLATE_TEST_CAP_PER_LANG = 500
+
+# Calibration & Abstention
+ABSTENTION_TARGET_PRECISION = 0.85
+ECE_NUM_BINS = 15
+
+# Default Google Drive Mount Root on Colab
+COLAB_DRIVE_ROOT = Path("/content/drive/MyDrive/PolyVerity")
+
+
+# ---------------------------------------------------------------------------
+# Environment, Paths & Google Drive Auto-Creation
+# ---------------------------------------------------------------------------
+def is_colab() -> bool:
+    """Return True when executing inside a Google Colab runtime."""
+    try:
+        import google.colab  # type: ignore  # noqa: F401
+
+        return True
+    except ImportError:
+        return Path("/content").exists() and os.environ.get("COLAB_RELEASE_TAG") is not None
+
+
+def mount_drive_if_colab(mount_point: str = "/content/drive") -> bool:
+    """Mount Google Drive if running inside Google Colab and not yet mounted."""
+    if not is_colab():
+        return False
+    mp = Path(mount_point)
+    if (mp / "MyDrive").exists():
+        return True
+    from google.colab import drive  # type: ignore
+
+    drive.mount(mount_point, force_remount=False)
+    return (mp / "MyDrive").exists()
+
+
+def get_base_dir(base_dir: str | Path | None = None) -> Path:
+    """Resolve the active PolyVerity root directory (Drive on Colab, env override, or local)."""
+    if base_dir is not None:
+        return Path(base_dir)
+    env_root = os.environ.get("POLYVERITY_ROOT")
+    if env_root:
+        return Path(env_root)
+    if Path("/content/drive/MyDrive").exists():
+        return COLAB_DRIVE_ROOT
+    return Path(__file__).resolve().parent
+
+
+def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
+    """Return a dictionary of all canonical project and artifact paths."""
+    root = get_base_dir(base_dir)
+    data_dir = root / "data"
+    index_dir = root / "index"
+    query_cache_dir = index_dir / "query_cache"
+    baselines_dir = root / "baselines"
+    retrieved_dir = root / "retrieved"
+    models_dir = root / "models"
+    checkpoints_dir = models_dir / "checkpoints"
+    mdeberta_best_dir = models_dir / "mdeberta_best"
+    translations_dir = root / "translations"
+    results_dir = root / "results"
+
+    return {
+        "root": root,
+        "data_dir": data_dir,
+        "index_dir": index_dir,
+        "query_cache_dir": query_cache_dir,
+        "baselines_dir": baselines_dir,
+        "retrieved_dir": retrieved_dir,
+        "models_dir": models_dir,
+        "checkpoints_dir": checkpoints_dir,
+        "mdeberta_best_dir": mdeberta_best_dir,
+        "translations_dir": translations_dir,
+        "results_dir": results_dir,
+        # Canonical Files
+        "xfact_train": data_dir / "xfact_train.parquet",
+        "xfact_val": data_dir / "xfact_val.parquet",
+        "xfact_test": data_dir / "xfact_test.parquet",
+        "xnli_train": data_dir / "xnli_train.parquet",
+        "xnli_val": data_dir / "xnli_val.parquet",
+        "xnli_test": data_dir / "xnli_test.parquet",
+        "corpus": data_dir / "corpus.parquet",
+        "xnli_gold_doc_map": data_dir / "xnli_gold_doc_map.parquet",
+        "xfact_gold_doc_map": data_dir / "xfact_gold_doc_map.parquet",
+        "split_metadata": data_dir / "split_metadata.json",
+        "faiss_index": index_dir / "bge_m3.faiss",
+        "corpus_ids": index_dir / "corpus_ids.npy",
+        "bm25_pkl": baselines_dir / "bm25.pkl",
+        "tfidf_char_retriever": baselines_dir / "tfidf_char_retriever.joblib",
+        "tfidf_lr_claim": baselines_dir / "tfidf_lr_claim.joblib",
+        "tfidf_lr_bm25": baselines_dir / "tfidf_lr_bm25.joblib",
+        "retrieved_train": retrieved_dir / "train_top5.parquet",
+        "retrieved_val": retrieved_dir / "val_top5.parquet",
+        "retrieved_test": retrieved_dir / "test_top5.parquet",
+        "temperature_json": models_dir / "temperature.json",
+        "threshold_json": models_dir / "threshold.json",
+        "nllb_cache": translations_dir / "nllb_cache.parquet",
+        "demo_cache": results_dir / "demo_cache.json",
+    }
+
+
+def ensure_dirs(base_dir: str | Path | None = None) -> dict[str, Path]:
+    """Create the PolyVerity directory tree (including Google Drive on Colab) if missing."""
+    paths = get_paths(base_dir)
+    dir_keys = [
+        "root",
+        "data_dir",
+        "index_dir",
+        "query_cache_dir",
+        "baselines_dir",
+        "retrieved_dir",
+        "models_dir",
+        "checkpoints_dir",
+        "mdeberta_best_dir",
+        "translations_dir",
+        "results_dir",
+    ]
+    for key in dir_keys:
+        paths[key].mkdir(parents=True, exist_ok=True)
+    return paths
+
+
+def exists_or_build(
+    target_paths: Path | Sequence[Path],
+    build_fn: Callable[[], Any],
+    force: bool = False,
+    description: str = "",
+) -> bool:
+    """Skip build_fn if all target_paths already exist and are non-empty; return True if built."""
+    targets = [Path(target_paths)] if isinstance(target_paths, (str, Path)) else [Path(p) for p in target_paths]
+
+    def _ready(p: Path) -> bool:
+        if not p.exists():
+            return False
+        if p.is_dir():
+            return any(p.iterdir())
+        return p.stat().st_size > 0
+
+    if not force and all(_ready(p) for p in targets):
+        label = description or ", ".join(p.name for p in targets)
+        print(f"[SKIP] Found existing artifact(s): {label}")
+        return False
+
+    label = description or ", ".join(p.name for p in targets)
+    print(f"[BUILD] Generating: {label}")
+    build_fn()
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Reproducibility & Hardware Helpers (Lazy torch imports for CPU-only safety)
+# ---------------------------------------------------------------------------
+def set_seed(seed: int = SEED) -> None:
+    """Set Python, NumPy, and PyTorch (if installed) random seeds deterministically."""
+    random.seed(seed)
+    np.random.seed(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    try:
+        import torch
+
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except ImportError:
+        pass
+
+
+def assert_gpu_available(allow_cpu: bool = False) -> str:
+    """Verify CUDA GPU availability for heavy stages (02-04); fail loudly if missing."""
+    import torch
+
+    if torch.cuda.is_available():
+        name = torch.cuda.get_device_name(0)
+        vram = get_vram_gb()
+        bf16_ok = torch.cuda.is_bf16_supported()
+        print(f"[GPU] Using {name} | VRAM: {vram:.2f} GB | bf16 supported: {bf16_ok}")
+        return "cuda"
+    if allow_cpu:
+        print("[WARN] CUDA GPU not detected; proceeding on CPU because allow_cpu=True.")
+        return "cpu"
+    raise RuntimeError(
+        "CUDA GPU is required for this stage. In Google Colab: Runtime -> Change runtime type -> L4 GPU (or T4 GPU)."
+    )
+
+
+def get_vram_gb() -> float:
+    """Return total VRAM (GB) of GPU 0, or 0.0 when running on CPU."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return 0.0
+        props = torch.cuda.get_device_properties(0)
+        return float(props.total_memory) / (1024**3)
+    except ImportError:
+        return 0.0
+
+
+def get_precision_flags() -> dict[str, bool]:
+    """Select native bf16 on L4/A100, fp16 on T4, or fp32 on CPU."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return {"bf16": False, "fp16": False}
+        bf16 = bool(torch.cuda.is_bf16_supported())
+        return {"bf16": bf16, "fp16": not bf16}
+    except ImportError:
+        return {"bf16": False, "fp16": False}
+
+
+def get_torch_dtype() -> Any:
+    """Return torch.bfloat16 on bf16-capable GPUs, torch.float16 on T4, else torch.float32."""
+    import torch
+
+    flags = get_precision_flags()
+    if flags["bf16"]:
+        return torch.bfloat16
+    if flags["fp16"]:
+        return torch.float16
+    return torch.float32
+
+
+def free_gpu(*objs: Any) -> None:
+    """Release model references, run garbage collection, and clear CUDA cache."""
+    for obj in objs:
+        try:
+            del obj
+        except Exception:
+            pass
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+    except ImportError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Text Normalization, Mixed-Script Language Detection & Schema Validation
+# ---------------------------------------------------------------------------
+def normalize_text(text: Any) -> str:
+    """Collapse whitespace and normalize Unicode NFKC without stripping script punctuation."""
+    if text is None or (isinstance(text, float) and np.isnan(text)):
+        return ""
+    s = unicodedata.normalize("NFKC", str(text))
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _char_script(ch: str) -> str | None:
+    """Classify a single Unicode letter/mark into 'hi', 'ar', 'ru', 'en', or None."""
+    cat = unicodedata.category(ch)
+    if not cat or cat[0] not in ("L", "M"):
+        return None
+    cp = ord(ch)
+    # Devanagari + Devanagari Extended
+    if (0x0900 <= cp <= 0x097F) or (0xA8E0 <= cp <= 0xA8FF):
+        return "hi"
+    # Arabic + Arabic Supplement + Arabic Extended-A + Presentation Forms
+    if (
+        (0x0600 <= cp <= 0x06FF)
+        or (0x0750 <= cp <= 0x077F)
+        or (0x08A0 <= cp <= 0x08FF)
+        or (0xFB50 <= cp <= 0xFDFF)
+        or (0xFE70 <= cp <= 0xFEFF)
+    ):
+        return "ar"
+    # Cyrillic + Cyrillic Supplement
+    if 0x0400 <= cp <= 0x052F:
+        return "ru"
+    # Basic & Extended Latin letters
+    if cat[0] == "L" and ((0x0041 <= cp <= 0x024F) or (0x1E00 <= cp <= 0x1EFF)):
+        return "en"
+    return None
+
+
+def detect_lang(text: str, non_latin_threshold: float = 0.15) -> str:
+    """Detect en/hi/ar/ru by counting Unicode script block proportions across letters & marks.
+
+    Selects the dominant non-Latin script ('hi', 'ar', or 'ru') whenever its share of
+    script characters exceeds 15%, preventing mixed-script claims like 'WHO ने कहा...'
+    or 'COVID-19 вакцина' from being misclassified as English.
+    """
+    if not text:
+        return "en"
+
+    counts = {"en": 0, "hi": 0, "ar": 0, "ru": 0}
+    for ch in text:
+        script = _char_script(ch)
+        if script is not None:
+            counts[script] += 1
+
+    total = sum(counts.values())
+    if total == 0:
+        return "en"
+
+    non_latin = {k: counts[k] for k in ("hi", "ar", "ru")}
+    best_non_latin = max(non_latin, key=non_latin.get)
+    if non_latin[best_non_latin] / total > non_latin_threshold:
+        return best_non_latin
+    return "en"
+
+
+def map_xfact_label(raw_label: Any, feature_names: Sequence[str] | None = None) -> int | None:
+    """Map an X-FACT ClassLabel integer or raw string label into unified {0, 1, 2}."""
+    if raw_label is None or (isinstance(raw_label, float) and np.isnan(raw_label)):
+        return None
+    if isinstance(raw_label, (int, np.integer)):
+        idx = int(raw_label)
+        if feature_names is not None and 0 <= idx < len(feature_names):
+            raw_label = feature_names[idx]
+        else:
+            return None
+    norm = normalize_text(str(raw_label)).lower()
+    return XFACT_LABEL_MAP.get(norm)
+
+
+def validate_unified_df(df: pd.DataFrame, name: str = "dataset") -> pd.DataFrame:
+    """Validate the strict 8-column Parquet schema, non-empty claims, languages, and labels."""
+    if list(df.columns) != UNIFIED_COLUMNS:
+        raise ValueError(
+            f"[{name}] Schema mismatch: expected {UNIFIED_COLUMNS}, got {list(df.columns)}"
+        )
+    if len(df) == 0:
+        raise ValueError(f"[{name}] DataFrame is empty.")
+
+    claims = df["claim"].fillna("").astype(str).str.strip()
+    empty_claims = int((claims == "").sum())
+    if empty_claims > 0:
+        raise ValueError(f"[{name}] Found {empty_claims} empty claim rows.")
+
+    labels = set(pd.to_numeric(df["label"], errors="coerce").dropna().astype(int).unique())
+    if not labels.issubset(VALID_LABELS) or df["label"].isna().any():
+        raise ValueError(f"[{name}] Invalid labels found: {df['label'].unique().tolist()}")
+
+    langs = set(df["lang"].dropna().astype(str).unique())
+    if not langs.issubset(set(LANGS)) or df["lang"].isna().any():
+        raise ValueError(f"[{name}] Unexpected languages found: {langs}")
+
+    return df
+
+
+def assert_no_split_leakage(
+    train_df: pd.DataFrame, val_df: pd.DataFrame, test_df: pd.DataFrame
+) -> None:
+    """Assert zero group_id overlap across train, validation, and test splits."""
+    tr_g = set(train_df["group_id"].astype(str))
+    va_g = set(val_df["group_id"].astype(str))
+    te_g = set(test_df["group_id"].astype(str))
+
+    ov_tv = tr_g & va_g
+    ov_tt = tr_g & te_g
+    ov_vt = va_g & te_g
+    if ov_tv or ov_tt or ov_vt:
+        raise AssertionError(
+            f"Split leakage detected! train∩val={len(ov_tv)}, train∩test={len(ov_tt)}, val∩test={len(ov_vt)}"
+        )
+
+
+def tokenize_claim_evidence(
+    tokenizer: Any,
+    claims: Sequence[str],
+    evidences: Sequence[str],
+    max_length: int = MAX_VERIFIER_LEN,
+    padding: bool | str = False,
+    return_tensors: str | None = None,
+) -> Any:
+    """Enforce one consistent directional NLI pair order: (claim, evidence).
+
+    Truncates evidence first ('only_second') so the claim is preserved intact, falling back
+    to 'longest_first' only if an unusually long claim prevents 'only_second' truncation.
+    """
+    claims_list = [normalize_text(c) for c in claims]
+    evid_list = [normalize_text(e) for e in evidences]
+    kwargs: dict[str, Any] = {
+        "max_length": max_length,
+        "padding": padding,
+    }
+    if return_tensors is not None:
+        kwargs["return_tensors"] = return_tensors
+
+    try:
+        return tokenizer(claims_list, evid_list, truncation="only_second", **kwargs)
+    except Exception:
+        return tokenizer(claims_list, evid_list, truncation="longest_first", **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Calibration (Temperature Scaling, 15-Bin ECE) & Abstention Math
+# ---------------------------------------------------------------------------
+def softmax_np(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+    """Numerically stable temperature-scaled softmax over the last axis."""
+    arr = np.asarray(logits, dtype=np.float64) / max(float(temperature), 1e-6)
+    arr = arr - np.max(arr, axis=-1, keepdims=True)
+    exp = np.exp(arr)
+    return exp / np.sum(exp, axis=-1, keepdims=True)
+
+
+def compute_nll(logits: np.ndarray, labels: np.ndarray, temperature: float = 1.0) -> float:
+    """Compute mean cross-entropy (negative log-likelihood) for logits and integer labels."""
+    probs = softmax_np(logits, temperature=temperature)
+    y = np.asarray(labels, dtype=np.int64)
+    p_true = np.clip(probs[np.arange(len(y)), y], 1e-12, 1.0)
+    return float(-np.mean(np.log(p_true)))
+
+
+def compute_ece(
+    probs: np.ndarray, labels: np.ndarray, n_bins: int = ECE_NUM_BINS
+) -> tuple[float, list[dict[str, float]]]:
+    """Compute Expected Calibration Error (ECE) over equal-width confidence bins."""
+    p = np.asarray(probs, dtype=np.float64)
+    y = np.asarray(labels, dtype=np.int64)
+    confidences = np.max(p, axis=1)
+    predictions = np.argmax(p, axis=1)
+    accuracies = (predictions == y).astype(np.float64)
+
+    bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    bins_info: list[dict[str, float]] = []
+    n = len(y)
+
+    for i in range(n_bins):
+        lo, hi = bin_edges[i], bin_edges[i + 1]
+        if i == 0:
+            mask = (confidences >= lo) & (confidences <= hi)
+        else:
+            mask = (confidences > lo) & (confidences <= hi)
+        count = int(np.sum(mask))
+        if count > 0:
+            avg_conf = float(np.mean(confidences[mask]))
+            avg_acc = float(np.mean(accuracies[mask]))
+            ece += (count / n) * abs(avg_acc - avg_conf)
+        else:
+            avg_conf = float((lo + hi) / 2.0)
+            avg_acc = 0.0
+        bins_info.append(
+            {
+                "bin_low": float(lo),
+                "bin_high": float(hi),
+                "count": float(count),
+                "avg_confidence": avg_conf,
+                "avg_accuracy": avg_acc,
+            }
+        )
+
+    return float(ece), bins_info
+
+
+def fit_temperature_lbfgs(logits: np.ndarray, labels: np.ndarray) -> float:
+    """Fit scalar temperature T > 0 on validation logits minimizing NLL via L-BFGS-B."""
+    logits_arr = np.asarray(logits, dtype=np.float64)
+    labels_arr = np.asarray(labels, dtype=np.int64)
+
+    def _objective(log_t: np.ndarray) -> float:
+        temp = float(np.exp(np.clip(log_t[0], -5.0, 5.0)))
+        return compute_nll(logits_arr, labels_arr, temperature=temp)
+
+    res = minimize(_objective, x0=np.array([0.0]), method="L-BFGS-B", bounds=[(-3.0, 3.5)])
+    best_t = float(np.exp(res.x[0]))
+    return max(0.05, min(best_t, 20.0))
+
+
+def select_abstention_threshold(
+    probs: np.ndarray,
+    labels: np.ndarray,
+    target_precision: float = ABSTENTION_TARGET_PRECISION,
+    min_coverage: float = 0.25,
+) -> dict[str, Any]:
+    """Sweep confidence thresholds to choose tau achieving ~target_precision with max coverage."""
+    p = np.asarray(probs, dtype=np.float64)
+    y = np.asarray(labels, dtype=np.int64)
+    confidences = np.max(p, axis=1)
+    preds = np.argmax(p, axis=1)
+    n = len(y)
+
+    candidates = np.round(np.linspace(0.35, 0.98, 64), 4)
+    curve: list[dict[str, float]] = []
+    qualifying: list[dict[str, float]] = []
+
+    for tau in candidates:
+        keep = confidences >= tau
+        cov = float(np.mean(keep))
+        if int(np.sum(keep)) == 0:
+            continue
+        sel_acc = float(np.mean(preds[keep] == y[keep]))
+        # Selective macro precision across classes predicted within kept subset
+        class_precs = []
+        for cls_id in (0, 1, 2):
+            pred_cls = keep & (preds == cls_id)
+            if int(np.sum(pred_cls)) > 0:
+                class_precs.append(float(np.mean(y[pred_cls] == cls_id)))
+        sel_macro_prec = float(np.mean(class_precs)) if class_precs else sel_acc
+        row = {
+            "threshold": float(tau),
+            "coverage": cov,
+            "selective_accuracy": sel_acc,
+            "selective_macro_precision": sel_macro_prec,
+            "kept_count": float(np.sum(keep)),
+            "total_count": float(n),
+        }
+        curve.append(row)
+        if sel_acc >= target_precision and cov >= min_coverage:
+            qualifying.append(row)
+
+    if qualifying:
+        # Highest coverage (lowest threshold) that meets target_precision
+        chosen = sorted(qualifying, key=lambda r: (-r["coverage"], r["threshold"]))[0]
+    elif curve:
+        # Fallback: threshold maximizing selective_accuracy while keeping >= min_coverage
+        feasible = [r for r in curve if r["coverage"] >= min_coverage] or curve
+        chosen = sorted(feasible, key=lambda r: (-r["selective_accuracy"], -r["coverage"]))[0]
+    else:
+        chosen = {
+            "threshold": 0.50,
+            "coverage": 1.0,
+            "selective_accuracy": float(np.mean(preds == y)),
+            "selective_macro_precision": float(np.mean(preds == y)),
+            "kept_count": float(n),
+            "total_count": float(n),
+        }
+
+    return {
+        "threshold": float(chosen["threshold"]),
+        "target_precision": float(target_precision),
+        "val_coverage": float(chosen["coverage"]),
+        "val_selective_accuracy": float(chosen["selective_accuracy"]),
+        "val_selective_macro_precision": float(chosen["selective_macro_precision"]),
+        "curve": curve,
+    }
+
+
+def apply_abstention(probs: np.ndarray, threshold: float) -> tuple[str, float, int]:
+    """Return (verdict_label, max_confidence, raw_pred_id) with abstention below threshold."""
+    p = np.asarray(probs, dtype=np.float64).ravel()
+    pred_id = int(np.argmax(p))
+    conf = float(p[pred_id])
+    if conf < float(threshold):
+        return ABSTAIN_LABEL, conf, pred_id
+    return LABEL_ID2STR[pred_id], conf, pred_id
+
+
+# ---------------------------------------------------------------------------
+# Modern NLLB-200 Translation Helper (No pipeline("translation")!)
+# ---------------------------------------------------------------------------
+class NLLBTranslator:
+    """Disk-cached NLLB-200 translator using AutoTokenizer + AutoModelForSeq2SeqLM."""
+
+    def __init__(
+        self,
+        cache_path: str | Path | None = None,
+        model_name: str = NLLB_MODEL_NAME,
+        device: str | None = None,
+        lazy: bool = True,
+    ) -> None:
+        paths = get_paths()
+        self.cache_path = Path(cache_path) if cache_path is not None else paths["nllb_cache"]
+        self.model_name = model_name
+        self.device = device
+        self.tokenizer: Any = None
+        self.model: Any = None
+        self._cache: dict[str, str] = {}
+        self._dirty = False
+        self._load_cache()
+        if not lazy:
+            self.load()
+
+    @staticmethod
+    def _make_key(text: str, src_code: str, tgt_code: str) -> str:
+        payload = f"{src_code}||{tgt_code}||{text}".encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    def _load_cache(self) -> None:
+        if self.cache_path.exists() and self.cache_path.stat().st_size > 0:
+            try:
+                df = pd.read_parquet(self.cache_path)
+                self._cache = dict(zip(df["cache_key"].astype(str), df["translated_text"].astype(str)))
+            except Exception as exc:
+                print(f"[WARN] Could not read NLLB cache at {self.cache_path}: {exc}")
+
+    def save_cache(self) -> None:
+        if not self._dirty or not self._cache:
+            return
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        df = pd.DataFrame(
+            {
+                "cache_key": list(self._cache.keys()),
+                "translated_text": list(self._cache.values()),
+            }
+        )
+        df.to_parquet(self.cache_path, index=False)
+        self._dirty = False
+
+    def load(self) -> None:
+        if self.model is not None and self.tokenizer is not None:
+            return
+        import torch
+        from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+        if self.device is None:
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        dtype = get_torch_dtype() if self.device == "cuda" else torch.float32
+        print(f"[NLLB] Loading {self.model_name} on {self.device} ({dtype})...")
+        self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+        self.model = AutoModelForSeq2SeqLM.from_pretrained(self.model_name, torch_dtype=dtype).to(self.device)
+        self.model.eval()
+
+    def unload(self) -> None:
+        self.save_cache()
+        m, t = self.model, self.tokenizer
+        self.model = None
+        self.tokenizer = None
+        free_gpu(m, t)
+
+    def translate_batch(
+        self,
+        texts: Sequence[str],
+        src_lang: str,
+        tgt_lang: str,
+        batch_size: int = 16,
+        max_new_tokens: int = 256,
+        num_beams: int = 2,
+    ) -> list[str]:
+        """Translate a batch of texts between NLLB-supported languages with persistent caching."""
+        if src_lang == tgt_lang:
+            return [normalize_text(t) for t in texts]
+
+        src_code = NLLB_LANG_CODES.get(src_lang, src_lang)
+        tgt_code = NLLB_LANG_CODES.get(tgt_lang, tgt_lang)
+
+        results: list[str] = [""] * len(texts)
+        missing_indices: list[int] = []
+        missing_texts: list[str] = []
+        missing_keys: list[str] = []
+
+        for idx, raw in enumerate(texts):
+            norm = normalize_text(raw)
+            if not norm:
+                results[idx] = ""
+                continue
+            key = self._make_key(norm, src_code, tgt_code)
+            if key in self._cache:
+                results[idx] = self._cache[key]
+            else:
+                missing_indices.append(idx)
+                missing_texts.append(norm)
+                missing_keys.append(key)
+
+        if missing_texts:
+            import torch
+
+            self.load()
+            self.tokenizer.src_lang = src_code
+            forced_bos_id = self.tokenizer.convert_tokens_to_ids(tgt_code)
+            if forced_bos_id is None or forced_bos_id == self.tokenizer.unk_token_id:
+                raise ValueError(f"Invalid NLLB target language token: {tgt_code}")
+
+            decoded_all: list[str] = []
+            for start in range(0, len(missing_texts), batch_size):
+                chunk = missing_texts[start : start + batch_size]
+                enc = self.tokenizer(
+                    chunk,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=256,
+                ).to(self.device)
+                with torch.no_grad():
+                    out_tokens = self.model.generate(
+                        **enc,
+                        forced_bos_token_id=forced_bos_id,
+                        max_new_tokens=max_new_tokens,
+                        num_beams=num_beams,
+                    )
+                decoded = self.tokenizer.batch_decode(out_tokens, skip_special_tokens=True)
+                decoded_all.extend([normalize_text(d) for d in decoded])
+
+            for idx, key, trans in zip(missing_indices, missing_keys, decoded_all):
+                results[idx] = trans
+                self._cache[key] = trans
+                self._dirty = True
+            self.save_cache()
+
+        return results
+
+    def translate(self, text: str, src_lang: str, tgt_lang: str) -> str:
+        return self.translate_batch([text], src_lang=src_lang, tgt_lang=tgt_lang, batch_size=1)[0]
+
+
+def save_json(data: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
