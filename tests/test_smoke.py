@@ -298,6 +298,82 @@ class TestPolyVeritySmoke(unittest.TestCase):
         ):
             py_compile.compile(str(PROJECT_ROOT / fname), doraise=True)
 
+    def test_fast_bm25_matches_okapi_exact_scores(self) -> None:
+        import math
+
+        docs = [
+            ["who", "confirmed", "water", "does", "not", "cure", "covid"],
+            ["गर्म", "पानी", "पीने", "से", "वायरस", "खत्म", "नहीं", "होता"],
+            ["вакцина", "не", "содержит", "микрочипы", "covid"],
+            ["covid", "vaccine", "microchips", "claim", "refuted"],
+            ["water", "water", "climate", "record", "warmest"],
+            ["common", "word", "appears", "everywhere"],
+        ]
+
+        class DummyBM25:
+            def __init__(self, corpus_tokens: list[list[str]], k1: float = 1.5, b: float = 0.75, epsilon: float = 0.25) -> None:
+                self.k1 = k1
+                self.b = b
+                self.corpus_size = len(corpus_tokens)
+                self.doc_len = [len(d) for d in corpus_tokens]
+                self.avgdl = sum(self.doc_len) / self.corpus_size
+                self.doc_freqs: list[dict[str, int]] = []
+                nd: dict[str, int] = {}
+                for doc in corpus_tokens:
+                    freqs: dict[str, int] = {}
+                    for tok in doc:
+                        freqs[tok] = freqs.get(tok, 0) + 1
+                    self.doc_freqs.append(freqs)
+                    for tok in freqs:
+                        nd[tok] = nd.get(tok, 0) + 1
+                idf_sum = 0.0
+                negative_idfs = []
+                self.idf: dict[str, float] = {}
+                for tok, freq in nd.items():
+                    val = math.log(self.corpus_size - freq + 0.5) - math.log(freq + 0.5)
+                    self.idf[tok] = val
+                    idf_sum += val
+                    if val < 0:
+                        negative_idfs.append(tok)
+                avg_idf = idf_sum / len(self.idf)
+                eps = epsilon * avg_idf
+                for tok in negative_idfs:
+                    self.idf[tok] = eps
+
+            def get_scores(self, query: list[str]) -> np.ndarray:
+                scores = np.zeros(self.corpus_size, dtype=np.float64)
+                doc_len = np.asarray(self.doc_len, dtype=np.float64)
+                for q in query:
+                    q_freq = np.asarray([df.get(q, 0) for df in self.doc_freqs], dtype=np.float64)
+                    idf = self.idf.get(q)
+                    if idf is not None:
+                        scores += idf * (
+                            q_freq * (self.k1 + 1.0)
+                            / (q_freq + self.k1 * (1.0 - self.b + self.b * doc_len / self.avgdl))
+                        )
+                return scores
+
+        dummy = DummyBM25(docs)
+        scorer = config.FastBM25Scorer(dummy)
+        queries = [
+            ["water", "water", "vaccine"],
+            ["गर्म", "पानी", "oov_token"],
+            ["unknown_only_token"],
+            ["вакцина", "микрочипы"],
+        ]
+        ref_scores = np.vstack([dummy.get_scores(q) for q in queries])
+        fast_scores = scorer.score_batch(queries)
+        self.assertTrue(np.allclose(fast_scores, ref_scores, atol=1e-5))
+
+        topk = scorer.topk_indices(queries, k=3, chunk_size=2)
+        self.assertEqual(len(topk), len(queries))
+        for row_idx, preds in enumerate(topk):
+            sorted_ref = np.sort(ref_scores[row_idx])[::-1][:3]
+            self.assertTrue(np.allclose(ref_scores[row_idx, preds], sorted_ref, atol=1e-5))
+            if len(np.unique(np.round(ref_scores[row_idx], 5))) >= 3:
+                expected_top3 = np.argsort(-ref_scores[row_idx], kind="mergesort")[:3].tolist()
+                self.assertEqual(preds, expected_top3)
+
 
 if __name__ == "__main__":
     unittest.main()

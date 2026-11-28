@@ -641,6 +641,113 @@ def apply_abstention(probs: np.ndarray, threshold: float) -> tuple[str, float, i
 
 
 # ---------------------------------------------------------------------------
+# Vectorized Exact BM25 Scorer (scipy.sparse CSR)
+# ---------------------------------------------------------------------------
+class FastBM25Scorer:
+    """Exact vectorized scipy.sparse CSR scorer wrapping a fitted rank_bm25.BM25Okapi object."""
+
+    def __init__(self, bm25: Any) -> None:
+        from scipy import sparse
+
+        self.corpus_size = int(bm25.corpus_size)
+        self.vocab: dict[str, int] = {tok: idx for idx, tok in enumerate(bm25.idf.keys())}
+        n_vocab = len(self.vocab)
+        k1 = float(getattr(bm25, "k1", 1.5))
+        b = float(getattr(bm25, "b", 0.75))
+        avgdl = max(float(getattr(bm25, "avgdl", 1.0)) or 1.0, 1e-9)
+        doc_len = bm25.doc_len
+        idf = bm25.idf
+
+        rows: list[int] = []
+        cols: list[int] = []
+        vals: list[float] = []
+
+        for doc_idx, freqs in enumerate(bm25.doc_freqs):
+            norm_d = k1 * (1.0 - b + b * (float(doc_len[doc_idx]) / avgdl))
+            for tok, tf in freqs.items():
+                if tf <= 0:
+                    continue
+                col = self.vocab.get(tok)
+                if col is None:
+                    continue
+                idf_val = float(idf.get(tok, 0.0))
+                if idf_val == 0.0:
+                    continue
+                w = idf_val * (float(tf) * (k1 + 1.0)) / (float(tf) + norm_d)
+                rows.append(doc_idx)
+                cols.append(col)
+                vals.append(w)
+
+        doc_term = sparse.csr_matrix(
+            (
+                np.asarray(vals, dtype=np.float32),
+                (np.asarray(rows, dtype=np.int32), np.asarray(cols, dtype=np.int32)),
+            ),
+            shape=(self.corpus_size, n_vocab),
+            dtype=np.float32,
+        )
+        self.term_doc = doc_term.T.tocsr()
+
+    def score_batch(self, tokenized_queries: Sequence[Sequence[str]]) -> np.ndarray:
+        """Return exact BM25 score matrix of shape (len(tokenized_queries), corpus_size)."""
+        from scipy import sparse
+
+        n_q = len(tokenized_queries)
+        n_vocab = len(self.vocab)
+        if n_q == 0 or self.corpus_size == 0 or n_vocab == 0:
+            return np.zeros((n_q, self.corpus_size), dtype=np.float32)
+
+        q_rows: list[int] = []
+        q_cols: list[int] = []
+        for i, toks in enumerate(tokenized_queries):
+            for tok in toks:
+                col = self.vocab.get(tok)
+                if col is not None:
+                    q_rows.append(i)
+                    q_cols.append(col)
+
+        if not q_rows:
+            return np.zeros((n_q, self.corpus_size), dtype=np.float32)
+
+        q_vals = np.ones(len(q_rows), dtype=np.float32)
+        q_mat = sparse.csr_matrix(
+            (q_vals, (np.asarray(q_rows, dtype=np.int32), np.asarray(q_cols, dtype=np.int32))),
+            shape=(n_q, n_vocab),
+            dtype=np.float32,
+        )
+        return (q_mat @ self.term_doc).toarray()
+
+    def topk_indices(
+        self,
+        tokenized_queries: Sequence[Sequence[str]],
+        k: int = 3,
+        chunk_size: int = 512,
+    ) -> list[list[int]]:
+        """Return top-k document indices (descending BM25 score) for a batch of tokenized queries."""
+        n_q = len(tokenized_queries)
+        if n_q == 0 or self.corpus_size == 0 or k <= 0:
+            return [[] for _ in range(n_q)]
+
+        eff_k = min(int(k), self.corpus_size)
+        results: list[list[int]] = []
+
+        for start in range(0, n_q, chunk_size):
+            batch_q = tokenized_queries[start : start + chunk_size]
+            scores = self.score_batch(batch_q)
+            if eff_k < self.corpus_size:
+                part = np.argpartition(-scores, kth=eff_k - 1, axis=1)[:, :eff_k]
+                row_idx = np.arange(scores.shape[0])[:, None]
+                part_scores = scores[row_idx, part]
+                order = np.argsort(-part_scores, axis=1, kind="mergesort")
+                top_mat = part[row_idx, order]
+            else:
+                top_mat = np.argsort(-scores, axis=1, kind="mergesort")[:, :eff_k]
+            results.extend(top_mat.tolist())
+
+        return results
+
+
+# ---------------------------------------------------------------------------
 # Modern NLLB-200 Translation Helper (No pipeline("translation")!)
 # ---------------------------------------------------------------------------
 class NLLBTranslator:

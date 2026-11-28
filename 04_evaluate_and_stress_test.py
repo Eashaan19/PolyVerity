@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import pickle
 import re
@@ -19,6 +20,11 @@ import torch
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
+import config as _pv_config
+
+if not hasattr(_pv_config, "FastBM25Scorer"):
+    importlib.reload(_pv_config)
+
 from config import (
     ECE_NUM_BINS,
     LABEL_ID2STR,
@@ -29,6 +35,7 @@ from config import (
     SEED,
     TRANSLATE_TEST_CAP_PER_LANG,
     BGE_MODEL_NAME,
+    FastBM25Scorer,
     assert_gpu_available,
     compute_ece,
     ensure_dirs,
@@ -404,22 +411,25 @@ def main(force: bool = False, allow_cpu: bool = False) -> dict[str, Path]:
         en_corpus_sub = corpus_df[corpus_df["lang"] == "en"].reset_index(drop=True)
         en_corpus_texts = en_corpus_sub["text"].astype(str).tolist()
         bm25_en = BM25Okapi([_unicode_tokens(t) for t in en_corpus_texts])
+        bm25_en_fast = FastBM25Scorer(bm25_en)
+        bm25_full_fast = FastBM25Scorer(bm25_full)
 
         print("[B2a] Retrieving fair English-corpus BM25 on XNLI and full-corpus BM25 on non-English X-FACT...")
         t_b2a = time.perf_counter()
-        b2a_evid: list[str] = []
-        for eq, src in zip(en_claims, m_sources):
-            toks = _unicode_tokens(eq)
-            if src == "xnli":
-                sc = bm25_en.get_scores(toks)
-                top3 = np.argsort(sc)[::-1][:3]
-                b2a_evid.append(" ||| ".join(en_corpus_texts[j] for j in top3))
-            else:
-                # X-FACT ground-truth snippets are strictly non-English (hi/ar/ru), so searching full corpus
-                # documents lexical Translate-Query failure cleanly without stripping all X-FACT evidence.
-                sc = bm25_full.get_scores(toks)
-                top3 = np.argsort(sc)[::-1][:3]
-                b2a_evid.append(" ||| ".join(doc_text_map.get(bm25_full_ids[j], "") for j in top3))
+        b2a_evid: list[str] = [""] * len(en_claims)
+        xnli_q_pos = [i for i, src in enumerate(m_sources) if src == "xnli"]
+        xf_q_pos = [i for i, src in enumerate(m_sources) if src != "xnli"]
+
+        if xnli_q_pos:
+            xnli_top3 = bm25_en_fast.topk_indices([_unicode_tokens(en_claims[i]) for i in xnli_q_pos], k=3)
+            for pos, top3 in zip(xnli_q_pos, xnli_top3):
+                b2a_evid[pos] = " ||| ".join(en_corpus_texts[j] for j in top3)
+        if xf_q_pos:
+            # X-FACT ground-truth snippets are strictly non-English (hi/ar/ru), so searching full corpus
+            # documents lexical Translate-Query failure cleanly without stripping all X-FACT evidence.
+            xf_top3 = bm25_full_fast.topk_indices([_unicode_tokens(en_claims[i]) for i in xf_q_pos], k=3)
+            for pos, top3 in zip(xf_q_pos, xf_top3):
+                b2a_evid[pos] = " ||| ".join(doc_text_map.get(bm25_full_ids[j], "") for j in top3)
         logits_b2a = _predict_verifier_logits(verifier_model, verifier_tok, en_claims, b2a_evid, device)
         b2a_lat = nllb_ms_per_claim + ((time.perf_counter() - t_b2a) * 1000.0 / max(len(m_claims), 1))
         p_b2a = np.argmax(softmax_np(logits_b2a, temperature=temperature), axis=1)

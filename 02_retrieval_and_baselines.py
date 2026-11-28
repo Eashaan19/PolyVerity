@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import pickle
 import re
@@ -18,6 +19,11 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import FeatureUnion, Pipeline
 
+import config as _pv_config
+
+if not hasattr(_pv_config, "FastBM25Scorer"):
+    importlib.reload(_pv_config)
+
 from config import (
     BGE_MODEL_NAME,
     LANGS,
@@ -25,6 +31,7 @@ from config import (
     SEED,
     XFACT_TARGET_LANGS,
     XNLI_TRAIN_PER_LANG,
+    FastBM25Scorer,
     assert_gpu_available,
     ensure_dirs,
     exists_or_build,
@@ -250,8 +257,8 @@ def evaluate_retrieval_suite(
         sub_faiss = faiss.IndexFlatIP(sub_vecs.shape[1])
         sub_faiss.add(sub_vecs)
 
-        # 2) BM25 sub-index
-        sub_bm25 = BM25Okapi([unicode_tokenize(t) for t in cand_texts])
+        # 2) BM25 sub-index (vectorized CSR)
+        sub_bm25_fast = FastBM25Scorer(BM25Okapi([unicode_tokenize(t) for t in cand_texts]))
 
         # 3) Char TF-IDF sub-index
         char_vec = char_bundle["vectorizer"]
@@ -270,12 +277,10 @@ def evaluate_retrieval_suite(
             m_bge = _compute_ranking_metrics(bge_ranked, gold_sets)
             records_4x4.append({"retriever": "BGE-M3", "query_lang": qlang, "doc_lang": dlang, **m_bge})
 
-            # BM25 ranking
-            bm25_ranked = []
-            for q_text in q_df["claim"].tolist():
-                scores = sub_bm25.get_scores(unicode_tokenize(q_text))
-                top_pos = np.argsort(scores)[::-1][:10]
-                bm25_ranked.append([cand_doc_ids[i] for i in top_pos])
+            # BM25 ranking (vectorized CSR)
+            q_toks = [unicode_tokenize(q_text) for q_text in q_df["claim"].tolist()]
+            bm25_top_pos = sub_bm25_fast.topk_indices(q_toks, k=10)
+            bm25_ranked = [[cand_doc_ids[i] for i in row] for row in bm25_top_pos]
             m_bm25 = _compute_ranking_metrics(bm25_ranked, gold_sets)
             records_4x4.append({"retriever": "BM25", "query_lang": qlang, "doc_lang": dlang, **m_bm25})
 
@@ -324,7 +329,7 @@ def evaluate_retrieval_suite(
         row.id: set(json.loads(row.gold_doc_ids))
         for row in xfact_gold_df.itertuples(index=False)
     }
-    bm25_full = bm25_bundle["bm25"]
+    bm25_full_fast = FastBM25Scorer(bm25_bundle["bm25"])
     bm25_doc_ids = bm25_bundle["doc_ids"]
     char_vec = char_bundle["vectorizer"]
     char_mat = char_bundle["doc_matrix"]
@@ -352,12 +357,9 @@ def evaluate_retrieval_suite(
             {"retriever": "BGE-M3", "lang": lang, **_compute_ranking_metrics(bge_preds, gold_sets)}
         )
 
-        # BM25 global corpus search
-        bm25_preds = []
-        for q_text in claims:
-            sc = bm25_full.get_scores(unicode_tokenize(q_text))
-            top_i = np.argsort(sc)[::-1][:10]
-            bm25_preds.append([bm25_doc_ids[i] for i in top_i])
+        # BM25 global corpus search (vectorized CSR)
+        bm25_top = bm25_full_fast.topk_indices([unicode_tokenize(q) for q in claims], k=10)
+        bm25_preds = [[bm25_doc_ids[i] for i in row] for row in bm25_top]
         xf_ret_rows.append(
             {"retriever": "BM25", "lang": lang, **_compute_ranking_metrics(bm25_preds, gold_sets)}
         )
@@ -394,6 +396,7 @@ def build_split_retrieved_cache(
     bm25_bundle: dict[str, Any],
     out_path: Path,
     device: str,
+    bm25_scorer: FastBM25Scorer | None = None,
 ) -> pd.DataFrame:
     """Save BGE-M3 top-5 (doc_ids, texts, langs, scores) and BM25 top-3 texts for a split."""
     if out_path.exists() and out_path.stat().st_size > 0:
@@ -423,8 +426,11 @@ def build_split_retrieved_cache(
     ).astype(np.float32)
     scores_mat, idxs_mat = faiss_index.search(q_emb, 5)
 
-    bm25 = bm25_bundle["bm25"]
+    bm25_scorer = bm25_scorer or FastBM25Scorer(bm25_bundle["bm25"])
     bm25_doc_ids = bm25_bundle["doc_ids"]
+    print(f"[RETRIEVE] Computing vectorized BM25 top-3 for {split_name} ({len(claims):,} rows)...")
+    tokenized_claims = [unicode_tokenize(c) for c in claims]
+    bm25_top3_all = bm25_scorer.topk_indices(tokenized_claims, k=3)
 
     rows: list[dict[str, Any]] = []
     for i, rec in enumerate(combined.itertuples(index=False)):
@@ -433,10 +439,8 @@ def build_split_retrieved_cache(
         bge_texts = [doc_text_map.get(did, "") for did in bge_ids]
         bge_langs = [doc_lang_map.get(did, "en") for did in bge_ids]
 
-        # BM25 top-3
-        bm_scores = bm25.get_scores(unicode_tokenize(rec.claim))
-        top3_idx = np.argsort(bm_scores)[::-1][:3]
-        bm25_texts = [doc_text_map.get(bm25_doc_ids[j], "") for j in top3_idx]
+        # BM25 top-3 (precomputed vectorized CSR)
+        bm25_texts = [doc_text_map.get(bm25_doc_ids[j], "") for j in bm25_top3_all[i]]
 
         rows.append(
             {
@@ -595,14 +599,15 @@ def main(force: bool = False, allow_cpu: bool = False) -> dict[str, Path]:
         description="4x4 cross-lingual & X-FACT retrieval evaluation",
     )
 
+    bm25_scorer = FastBM25Scorer(bm25_bundle["bm25"])
     ret_train = build_split_retrieved_cache(
-        "train", xnli_train, xf_train, corpus_df, bge_model, faiss_index, corpus_ids, bm25_bundle, paths["retrieved_train"], device
+        "train", xnli_train, xf_train, corpus_df, bge_model, faiss_index, corpus_ids, bm25_bundle, paths["retrieved_train"], device, bm25_scorer=bm25_scorer
     )
     build_split_retrieved_cache(
-        "val", xnli_val, xf_val, corpus_df, bge_model, faiss_index, corpus_ids, bm25_bundle, paths["retrieved_val"], device
+        "val", xnli_val, xf_val, corpus_df, bge_model, faiss_index, corpus_ids, bm25_bundle, paths["retrieved_val"], device, bm25_scorer=bm25_scorer
     )
     build_split_retrieved_cache(
-        "test", xnli_test, xf_test, corpus_df, bge_model, faiss_index, corpus_ids, bm25_bundle, paths["retrieved_test"], device
+        "test", xnli_test, xf_test, corpus_df, bge_model, faiss_index, corpus_ids, bm25_bundle, paths["retrieved_test"], device, bm25_scorer=bm25_scorer
     )
 
     free_gpu(bge_model)
