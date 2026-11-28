@@ -1,0 +1,451 @@
+{
+  "tab1": {
+    "WHO ने कहा है कि रोज़ सुबह गर्म पानी पीने से COVID-19 वायरस पूरी तरह खत्म हो जाता है।": {
+      "mode": "live",
+      "claim": "WHO ने कहा है कि रोज़ सुबह गर्म पानी पीने से COVID-19 वायरस पूरी तरह खत्म हो जाता है।",
+      "detected_lang": "hi",
+      "verdict": "Unverified / Low Confidence",
+      "raw_pred_label": "Refutes",
+      "confidence": 0.6489198909447564,
+      "threshold": 0.77,
+      "probabilities": {
+        "Supports": 0.047823526579232986,
+        "Refutes": 0.6489198909447564,
+        "Not Enough Info": 0.30325658247601067
+      },
+      "evidences": [
+        {
+          "doc_id": "doc_023376",
+          "lang": "hi",
+          "score": 0.6749814748764038,
+          "text": "21 de mar. de 2020 — कई जगह ये दावे किए जा रहे हैं कि गर्मी की मदद से कोरोना वायरस को ख़त्म किया जा सकता है. कई दावों में पानी को गर्म करके पीने की सलाह दी जा रही है. यहां तक कि ...",
+          "localized_text": "21 de mar. de 2020 — कई जगह ये दावे किए जा रहे हैं कि गर्मी की मदद से कोरोना वायरस को ख़त्म किया जा सकता है. कई दावों में पानी को गर्म करके पीने की सलाह दी जा रही है. यहां तक कि ..."
+        },
+        {
+          "doc_id": "doc_020100",
+          "lang": "hi",
+          "score": 0.6594972610473633,
+          "text": "Jun 2, 2020 — तस्वीर में दावाकिया गया है कि खूब पानी पीने और गर्म पानी में नमक और विनेगर(सिरका) डालकर गरारे करने से कोरोना वायरस ख़त्म हो जाता है.(आर्काइव लिंक). लिखा है-. कोरोना ...",
+          "localized_text": "Jun 2, 2020 — तस्वीर में दावाकिया गया है कि खूब पानी पीने और गर्म पानी में नमक और विनेगर(सिरका) डालकर गरारे करने से कोरोना वायरस ख़त्म हो जाता है.(आर्काइव लिंक). लिखा है-. कोरोना ..."
+        },
+        {
+          "doc_id": "doc_016196",
+          "lang": "hi",
+          "score": 0.6531047224998474,
+          "text": "17 Apr 2020 — कोरोना वायरस से बचाव के लिए गर्म पानी या चाय पीने की सलाह सोशल मीडिया पर दी जा रही है, लेकिन क्या ... और जहां तक कोरोना वायरस की बात है, तो अब तक हुए किसी भी रिसर्च में इस बात की पुष्टि नहीं ... कुछ रिसर्च ये बताते हैं कि 60 से 65 डिग्री सेल्सियस तापमान में कोरोना वायरस नष्ट हो जाता है. ... IPL FINAL- मुंबई इंडियन्स को तीसरा झटका, दिल्ली ने दी 157 की चुनौती.",
+          "localized_text": "17 Apr 2020 — कोरोना वायरस से बचाव के लिए गर्म पानी या चाय पीने की सलाह सोशल मीडिया पर दी जा रही है, लेकिन क्या ... और जहां तक कोरोना वायरस की बात है, तो अब तक हुए किसी भी रिसर्च में इस बात की पुष्टि नहीं ... कुछ रिसर्च ये बताते हैं कि 60 से 65 डिग्री सेल्सियस तापमान में कोरोना वायरस नष्ट हो जाता है. ... IPL FINAL- मुंबई इंडियन्स को तीसरा झटका, दिल्ली ने दी 157 की चुनौती."
+        }
+      ],
+      "explanation": "पता लगाया गया भाषाः हिंदी (hi) शीर्ष पार-भाषाई साक्ष्य (hi) समानता = 0.675. मापने योग्य फैसलाः अप्रत्याशित / कम आत्मविश्वास (64.9% आत्मविश्वास, सीमा = 0.77) ।\n\n[EN] Detected language: Hindi (hi). Top cross-lingual evidence (hi) similarity=0.675. Calibrated verdict: Unverified / Low Confidence (64.9% confidence, threshold=0.77)."
+    },
+    "COVID-19 вакцина содержит микрочипы, которые отслеживают местоположение каждого человека.": {
+      "mode": "live",
+      "claim": "COVID-19 вакцина содержит микрочипы, которые отслеживают местоположение каждого человека.",
+      "detected_lang": "ru",
+      "verdict": "Not Enough Info",
+      "raw_pred_label": "Not Enough Info",
+      "confidence": 0.7811485943658737,
+      "threshold": 0.77,
+      "probabilities": {
+        "Supports": 0.06195430362929392,
+        "Refutes": 0.15689710200483237,
+        "Not Enough Info": 0.7811485943658737
+      },
+      "evidences": [
+        {
+          "doc_id": "doc_020373",
+          "lang": "hi",
+          "score": 0.6567538976669312,
+          "text": "तस्वीर में दिख रही चीज COVID19 की वैक्सीन है",
+          "localized_text": "То, что вы видите на фотографии - это вакцина от COVID-19."
+        },
+        {
+          "doc_id": "doc_028239",
+          "lang": "ru",
+          "score": 0.5803762674331665,
+          "text": "... инфекции в мире. Спортсмен уверен, что людей будут чипировать под предлогом вакцины от COVID-19. Я думаю, что людей готовят к чипизации.",
+          "localized_text": "... инфекции в мире. Спортсмен уверен, что людей будут чипировать под предлогом вакцины от COVID-19. Я думаю, что людей готовят к чипизации."
+        },
+        {
+          "doc_id": "doc_027321",
+          "lang": "ru",
+          "score": 0.5631073117256165,
+          "text": "1 day ago — Вакцина против COVID-19, разработанная совместно немецкой компанией BioNTech и американской фирмой Pfizer, доказала свою ...",
+          "localized_text": "1 day ago — Вакцина против COVID-19, разработанная совместно немецкой компанией BioNTech и американской фирмой Pfizer, доказала свою ..."
+        }
+      ],
+      "explanation": "Выявленный язык: русский (ru). Самые высокие межязычные доказательства (hi) сходства = 0,657.\n\n[EN] Detected language: Russian (ru). Top cross-lingual evidence (hi) similarity=0.657. Calibrated verdict: Not Enough Info (78.1% confidence, threshold=0.77)."
+    },
+    "أعلنت منظمة الأرصاد العالمية أن العقد الماضي كان الأكثر حرارة في التاريخ المسجل.": {
+      "mode": "live",
+      "claim": "أعلنت منظمة الأرصاد العالمية أن العقد الماضي كان الأكثر حرارة في التاريخ المسجل.",
+      "detected_lang": "ar",
+      "verdict": "Unverified / Low Confidence",
+      "raw_pred_label": "Refutes",
+      "confidence": 0.5624119539217638,
+      "threshold": 0.77,
+      "probabilities": {
+        "Supports": 0.04728079368335869,
+        "Refutes": 0.5624119539217638,
+        "Not Enough Info": 0.39030725239487746
+      },
+      "evidences": [
+        {
+          "doc_id": "doc_021727",
+          "lang": "ar",
+          "score": 0.6516408324241638,
+          "text": "الادعاء. سجلت ولاية أدرار الجزائرية أعلى درجة حرارة على وجه الأرض إذ بلغت 48 درجة مئوية. نشر عن الخبر.",
+          "localized_text": "الادعاء. سجلت ولاية أدرار الجزائرية أعلى درجة حرارة على وجه الأرض إذ بلغت 48 درجة مئوية. نشر عن الخبر."
+        },
+        {
+          "doc_id": "doc_021728",
+          "lang": "ar",
+          "score": 0.6405425667762756,
+          "text": "Jul 1, 2020 — سجلت ولاية أدرار اليوم الأربعاء، أعلى درجة حرارة في العالم بلغت 48 درجة مئوية. ... حرارة 47.3، في حين جاءت في المركز التاسع ولاية تيميمون بدرجة حرارة 47.1. الجزائر. ... ورقلة المرتبة الأولى عالميا، بدرجة حرارة بلغت 47.9 درجة مئوية، وجاءت في ... “ديلى ميل” Daily mail البريطانية أنه إذا لم يكن هذا العام 2020 الأكثر سخونة.",
+          "localized_text": "Jul 1, 2020 — سجلت ولاية أدرار اليوم الأربعاء، أعلى درجة حرارة في العالم بلغت 48 درجة مئوية. ... حرارة 47.3، في حين جاءت في المركز التاسع ولاية تيميمون بدرجة حرارة 47.1. الجزائر. ... ورقلة المرتبة الأولى عالميا، بدرجة حرارة بلغت 47.9 درجة مئوية، وجاءت في ... “ديلى ميل” Daily mail البريطانية أنه إذا لم يكن هذا العام 2020 الأكثر سخونة."
+        },
+        {
+          "doc_id": "doc_021729",
+          "lang": "ar",
+          "score": 0.6284937858581543,
+          "text": "Jul 1, 2020 — سجلت ولاية أدرار اليوم الأربعاء، أعلى درجة حرارة في العالم بلغت 48 درجة مئوية. وحسب ما جاء في جدول مؤشر الحرارة العالمي، فقد إحتلت ولاية عين صالح ...",
+          "localized_text": "Jul 1, 2020 — سجلت ولاية أدرار اليوم الأربعاء، أعلى درجة حرارة في العالم بلغت 48 درجة مئوية. وحسب ما جاء في جدول مؤشر الحرارة العالمي، فقد إحتلت ولاية عين صالح ..."
+        }
+      ],
+      "explanation": "اللغة المكتشفة: العربية (ar). أقصى دليل على التشابه بين اللغات (ar) = 0.652. الحكم المعدل: غير المثبت / قلة الثقة (56.2% الثقة، عتبة = 0.77).\n\n[EN] Detected language: Arabic (ar). Top cross-lingual evidence (ar) similarity=0.652. Calibrated verdict: Unverified / Low Confidence (56.2% confidence, threshold=0.77)."
+    },
+    "A marathon runner completed the 42-kilometer race in cool autumn weather while spectators cheered.": {
+      "mode": "live",
+      "claim": "A marathon runner completed the 42-kilometer race in cool autumn weather while spectators cheered.",
+      "detected_lang": "en",
+      "verdict": "Not Enough Info",
+      "raw_pred_label": "Not Enough Info",
+      "confidence": 0.8127740729295398,
+      "threshold": 0.77,
+      "probabilities": {
+        "Supports": 0.1195126912726687,
+        "Refutes": 0.06771323579779148,
+        "Not Enough Info": 0.8127740729295398
+      },
+      "evidences": [
+        {
+          "doc_id": "doc_006743",
+          "lang": "ar",
+          "score": 0.6058021187782288,
+          "text": "أنا وكأني أعرف كم قطعت من المسافات.",
+          "localized_text": "It's like I know how many distances I've cut."
+        },
+        {
+          "doc_id": "doc_004968",
+          "lang": "en",
+          "score": 0.6023986339569092,
+          "text": ". running up and down.",
+          "localized_text": ". running up and down."
+        },
+        {
+          "doc_id": "doc_003403",
+          "lang": "en",
+          "score": 0.5731751918792725,
+          "text": "I'm like, I know how far I've gotten.",
+          "localized_text": "I'm like, I know how far I've gotten."
+        }
+      ],
+      "explanation": "Detected language: English (en). Top cross-lingual evidence (ar) similarity=0.606. Calibrated verdict: Not Enough Info (81.3% confidence, threshold=0.77)."
+    },
+    "The new municipal transit bill eliminated all bus fares across every city district immediately.": {
+      "mode": "live",
+      "claim": "The new municipal transit bill eliminated all bus fares across every city district immediately.",
+      "detected_lang": "en",
+      "verdict": "Unverified / Low Confidence",
+      "raw_pred_label": "Not Enough Info",
+      "confidence": 0.6192548122636095,
+      "threshold": 0.77,
+      "probabilities": {
+        "Supports": 0.06255518271410503,
+        "Refutes": 0.3181900050222855,
+        "Not Enough Info": 0.6192548122636095
+      },
+      "evidences": [
+        {
+          "doc_id": "doc_014338",
+          "lang": "hi",
+          "score": 0.5409021377563477,
+          "text": "वकीलों को अब नहीं देना होगा टोल टैक्स.",
+          "localized_text": "Lawyers no longer have to pay toll taxes."
+        },
+        {
+          "doc_id": "doc_023310",
+          "lang": "hi",
+          "score": 0.525361180305481,
+          "text": "उत्तर प्रदेश देश का पहला राज्य बना जहां पर आरक्षण को पूर्ण रूप से हटा दिया गया है।",
+          "localized_text": "Uttar Pradesh became the first state in the country where reservation has been completely abolished."
+        },
+        {
+          "doc_id": "doc_002768",
+          "lang": "ru",
+          "score": 0.5239545702934265,
+          "text": "Данная служба является безупречной.",
+          "localized_text": "This service is flawless."
+        }
+      ],
+      "explanation": "Detected language: English (en). Top cross-lingual evidence (hi) similarity=0.541. Calibrated verdict: Unverified / Low Confidence (61.9% confidence, threshold=0.77)."
+    }
+  },
+  "tab2": {
+    "The World Health Organization stated that drinking hot water every morning completely cures COVID-19.": {
+      "mode": "live",
+      "rows": [
+        {
+          "lang": "en",
+          "language_name": "English",
+          "translated_claim": "The World Health Organization stated that drinking hot water every morning completely cures COVID-19.",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Refutes",
+          "ours_confidence": 0.648803423913611,
+          "b1b_verdict": "Not Enough Info",
+          "top_evidence_lang": "hi",
+          "top_evidence_score": 0.6144872307777405
+        },
+        {
+          "lang": "hi",
+          "language_name": "Hindi",
+          "translated_claim": "विश्व स्वास्थ्य संगठन ने कहा कि हर सुबह गर्म पानी पीना COVID-19 का पूरी तरह से इलाज करता है।",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Refutes",
+          "ours_confidence": 0.6426909942352049,
+          "b1b_verdict": "Refutes",
+          "top_evidence_lang": "hi",
+          "top_evidence_score": 0.6433911919593811
+        },
+        {
+          "lang": "ar",
+          "language_name": "Arabic",
+          "translated_claim": "أعلنت منظمة الصحة العالمية أن شرب الماء الساخن كل صباح يعالج كوفيد-19 تمامًا.",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Refutes",
+          "ours_confidence": 0.634426252919131,
+          "b1b_verdict": "Refutes",
+          "top_evidence_lang": "hi",
+          "top_evidence_score": 0.612382709980011
+        },
+        {
+          "lang": "ru",
+          "language_name": "Russian",
+          "translated_claim": "Всемирная организация здравоохранения заявила, что пить горячую воду каждое утро полностью излечивает COVID-19.",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Refutes",
+          "ours_confidence": 0.6066959463977253,
+          "b1b_verdict": "Refutes",
+          "top_evidence_lang": "hi",
+          "top_evidence_score": 0.6026379466056824
+        }
+      ],
+      "ours_consistent": true,
+      "b1b_consistent": false
+    },
+    "The COVID-19 vaccine contains microchips that track every person's location.": {
+      "mode": "live",
+      "rows": [
+        {
+          "lang": "en",
+          "language_name": "English",
+          "translated_claim": "The COVID-19 vaccine contains microchips that track every person's location.",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Not Enough Info",
+          "ours_confidence": 0.671841033754402,
+          "b1b_verdict": "Refutes",
+          "top_evidence_lang": "hi",
+          "top_evidence_score": 0.6796286106109619
+        },
+        {
+          "lang": "hi",
+          "language_name": "Hindi",
+          "translated_claim": "COVID-19 वैक्सीन में माइक्रोचिप होते हैं जो प्रत्येक व्यक्ति के स्थान को ट्रैक करते हैं।",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Not Enough Info",
+          "ours_confidence": 0.7019789651777771,
+          "b1b_verdict": "Not Enough Info",
+          "top_evidence_lang": "hi",
+          "top_evidence_score": 0.6056870222091675
+        },
+        {
+          "lang": "ar",
+          "language_name": "Arabic",
+          "translated_claim": "يتضمن لقاح COVID-19 رقائق صغيرة تتبع موقع كل شخص.",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Not Enough Info",
+          "ours_confidence": 0.7462805438151121,
+          "b1b_verdict": "Not Enough Info",
+          "top_evidence_lang": "hi",
+          "top_evidence_score": 0.6153116822242737
+        },
+        {
+          "lang": "ru",
+          "language_name": "Russian",
+          "translated_claim": "Вакцина против COVID-19 содержит микрочипы, которые отслеживают местоположение каждого человека.",
+          "ours_verdict": "Not Enough Info",
+          "ours_raw_label": "Not Enough Info",
+          "ours_confidence": 0.7835888378115021,
+          "b1b_verdict": "Not Enough Info",
+          "top_evidence_lang": "hi",
+          "top_evidence_score": 0.6605380773544312
+        }
+      ],
+      "ours_consistent": true,
+      "b1b_consistent": false
+    },
+    "The World Meteorological Organization announced that the past decade was the warmest on record.": {
+      "mode": "live",
+      "rows": [
+        {
+          "lang": "en",
+          "language_name": "English",
+          "translated_claim": "The World Meteorological Organization announced that the past decade was the warmest on record.",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Refutes",
+          "ours_confidence": 0.6805663839658557,
+          "b1b_verdict": "Refutes",
+          "top_evidence_lang": "ar",
+          "top_evidence_score": 0.5994178056716919
+        },
+        {
+          "lang": "hi",
+          "language_name": "Hindi",
+          "translated_claim": "विश्व मौसम विज्ञान संगठन ने घोषणा की है कि पिछले एक दशक में सबसे ज्यादा गर्मी दर्ज की गई है।",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Refutes",
+          "ours_confidence": 0.6332131379746235,
+          "b1b_verdict": "Refutes",
+          "top_evidence_lang": "ar",
+          "top_evidence_score": 0.6222738027572632
+        },
+        {
+          "lang": "ar",
+          "language_name": "Arabic",
+          "translated_claim": "أعلنت منظمة الطقس العالمية أن العقد الماضي كان أكثر دفئاً على الإطلاق.",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Refutes",
+          "ours_confidence": 0.6530755758686649,
+          "b1b_verdict": "Not Enough Info",
+          "top_evidence_lang": "ar",
+          "top_evidence_score": 0.6034136414527893
+        },
+        {
+          "lang": "ru",
+          "language_name": "Russian",
+          "translated_claim": "Всемирная метеорологическая организация объявила, что последнее десятилетие было самым жарким в истории.",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Refutes",
+          "ours_confidence": 0.7132705811210016,
+          "b1b_verdict": "Refutes",
+          "top_evidence_lang": "ar",
+          "top_evidence_score": 0.5946260690689087
+        }
+      ],
+      "ours_consistent": true,
+      "b1b_consistent": false
+    },
+    "A marathon runner completed the 42-kilometer race in cool autumn weather while spectators cheered.": {
+      "mode": "live",
+      "rows": [
+        {
+          "lang": "en",
+          "language_name": "English",
+          "translated_claim": "A marathon runner completed the 42-kilometer race in cool autumn weather while spectators cheered.",
+          "ours_verdict": "Not Enough Info",
+          "ours_raw_label": "Not Enough Info",
+          "ours_confidence": 0.8127740729295398,
+          "b1b_verdict": "Supports",
+          "top_evidence_lang": "ar",
+          "top_evidence_score": 0.6058021187782288
+        },
+        {
+          "lang": "hi",
+          "language_name": "Hindi",
+          "translated_claim": "एक मैराथन धावक ने सर्दियों के ठंडे मौसम में 42 किलोमीटर की दौड़ पूरी की जबकि दर्शकों ने जयजयकार की।",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Not Enough Info",
+          "ours_confidence": 0.7316815968067066,
+          "b1b_verdict": "Refutes",
+          "top_evidence_lang": "en",
+          "top_evidence_score": 0.5689204335212708
+        },
+        {
+          "lang": "ar",
+          "language_name": "Arabic",
+          "translated_claim": "ركاب الماراثون يبلغ طوله 42 كيلومتراً في الطقس البارد في الخريف بينما كان المشاهدون يفرحون",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Not Enough Info",
+          "ours_confidence": 0.7060628005254788,
+          "b1b_verdict": "Supports",
+          "top_evidence_lang": "ar",
+          "top_evidence_score": 0.5658026933670044
+        },
+        {
+          "lang": "ru",
+          "language_name": "Russian",
+          "translated_claim": "Марафонщик завершил 42-километровую гонку в прохладную осеннюю погоду, а зрители радовались.",
+          "ours_verdict": "Not Enough Info",
+          "ours_raw_label": "Not Enough Info",
+          "ours_confidence": 0.7799689791040761,
+          "b1b_verdict": "Supports",
+          "top_evidence_lang": "ar",
+          "top_evidence_score": 0.6232758164405823
+        }
+      ],
+      "ours_consistent": true,
+      "b1b_consistent": false
+    },
+    "The new municipal transit bill eliminated all bus fares across every city district immediately.": {
+      "mode": "live",
+      "rows": [
+        {
+          "lang": "en",
+          "language_name": "English",
+          "translated_claim": "The new municipal transit bill eliminated all bus fares across every city district immediately.",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Not Enough Info",
+          "ours_confidence": 0.6192548122636095,
+          "b1b_verdict": "Refutes",
+          "top_evidence_lang": "hi",
+          "top_evidence_score": 0.5409021377563477
+        },
+        {
+          "lang": "hi",
+          "language_name": "Hindi",
+          "translated_claim": "नए नगर पारगमन बिल ने हर शहर के जिले में सभी बस किराए को तुरंत समाप्त कर दिया।",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Refutes",
+          "ours_confidence": 0.5150440455122702,
+          "b1b_verdict": "Not Enough Info",
+          "top_evidence_lang": "hi",
+          "top_evidence_score": 0.49690818786621094
+        },
+        {
+          "lang": "ar",
+          "language_name": "Arabic",
+          "translated_claim": "مشروع قانون المرور البلدي الجديد يزيل جميع أسعار الحافلات عبر كل منطقة المدينة على الفور.",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Not Enough Info",
+          "ours_confidence": 0.5525674783972062,
+          "b1b_verdict": "Refutes",
+          "top_evidence_lang": "hi",
+          "top_evidence_score": 0.5226987600326538
+        },
+        {
+          "lang": "ru",
+          "language_name": "Russian",
+          "translated_claim": "Новый муниципальный законопроект об транзите сразу же исключил все тарифы на автобусы в каждом городском районе.",
+          "ours_verdict": "Unverified / Low Confidence",
+          "ours_raw_label": "Not Enough Info",
+          "ours_confidence": 0.5297509539432089,
+          "b1b_verdict": "Refutes",
+          "top_evidence_lang": "hi",
+          "top_evidence_score": 0.5302730798721313
+        }
+      ],
+      "ours_consistent": false,
+      "b1b_consistent": false
+    }
+  }
+}

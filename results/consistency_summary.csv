@@ -1,0 +1,4 @@
+system,n_groups,all_4_agree_pct,mean_off_diag_agreement_pct
+B1b,500,7.8,37.96666666666667
+B2b,500,53.2,73.60000000000001
+Ours,500,40.400000000000006,63.7

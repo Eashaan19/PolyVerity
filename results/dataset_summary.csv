@@ -1,0 +1,55 @@
+dataset,split,lang,label_name,count
+X-FACT,test,ar,Not Enough Info,182
+X-FACT,test,ar,Refutes,123
+X-FACT,test,ar,Supports,9
+X-FACT,test,hi,Not Enough Info,212
+X-FACT,test,hi,Refutes,339
+X-FACT,test,ru,Not Enough Info,168
+X-FACT,test,ru,Refutes,189
+X-FACT,test,ru,Supports,85
+X-FACT,train,ar,Not Enough Info,895
+X-FACT,train,ar,Refutes,637
+X-FACT,train,ar,Supports,35
+X-FACT,train,hi,Not Enough Info,123
+X-FACT,train,hi,Refutes,722
+X-FACT,val,ar,Not Enough Info,120
+X-FACT,val,ar,Refutes,78
+X-FACT,val,ar,Supports,11
+X-FACT,val,hi,Not Enough Info,14
+X-FACT,val,hi,Refutes,98
+XNLI,test,ar,Not Enough Info,1670
+XNLI,test,ar,Refutes,1670
+XNLI,test,ar,Supports,1670
+XNLI,test,en,Not Enough Info,1670
+XNLI,test,en,Refutes,1670
+XNLI,test,en,Supports,1670
+XNLI,test,hi,Not Enough Info,1670
+XNLI,test,hi,Refutes,1670
+XNLI,test,hi,Supports,1670
+XNLI,test,ru,Not Enough Info,1670
+XNLI,test,ru,Refutes,1670
+XNLI,test,ru,Supports,1670
+XNLI,train,ar,Not Enough Info,6593
+XNLI,train,ar,Refutes,6549
+XNLI,train,ar,Supports,6740
+XNLI,train,en,Not Enough Info,6643
+XNLI,train,en,Refutes,6585
+XNLI,train,en,Supports,6772
+XNLI,train,hi,Not Enough Info,6643
+XNLI,train,hi,Refutes,6585
+XNLI,train,hi,Supports,6772
+XNLI,train,ru,Not Enough Info,6643
+XNLI,train,ru,Refutes,6585
+XNLI,train,ru,Supports,6772
+XNLI,val,ar,Not Enough Info,830
+XNLI,val,ar,Refutes,830
+XNLI,val,ar,Supports,830
+XNLI,val,en,Not Enough Info,830
+XNLI,val,en,Refutes,830
+XNLI,val,en,Supports,830
+XNLI,val,hi,Not Enough Info,830
+XNLI,val,hi,Refutes,830
+XNLI,val,hi,Supports,830
+XNLI,val,ru,Not Enough Info,830
+XNLI,val,ru,Refutes,830
+XNLI,val,ru,Supports,830
