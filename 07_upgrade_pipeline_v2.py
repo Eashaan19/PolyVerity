@@ -1069,17 +1069,18 @@ def main(
     xf_test = pd.read_parquet(paths["xfact_test"])
     ret_test_dense = pd.read_parquet(paths["retrieved_test"])
 
-    # Clean calibration split: 2,000 unused xnli_train rows (500 groups, 0 overlap with train/val/test) + xfact_val
-    train_groups, cal_xnli_df = _select_clean_cal_xnli(
-        xnli_train, xnli_val, xnli_test, xnli_per_lang=xnli_per_lang, cal_groups_count=500
-    )
-    cal_clean_df = pd.concat([cal_xnli_df, xf_val], ignore_index=True)
+    # Validation/calibration split: xnli_val + xfact_val (whose gold premises ARE indexed in corpus.parquet;
+    # xnli_train premises are excluded from corpus.parquet by design in Step 01, so calibrating on retrieved
+    # xnli_train would yield 0% retrieval hits and distort temperature T / gamma).
+    train_groups = xnli_train[xnli_train["lang"] == "en"]["group_id"].astype(str).unique()[:xnli_per_lang]
+    cal_clean_df = pd.concat([xnli_val, xf_val], ignore_index=True)
+    assert len(set(train_groups.tolist()) & set(xnli_val["group_id"].astype(str))) == 0, "Leakage: train overlaps val!"
+    assert len(set(xnli_val["group_id"].astype(str)) & set(xnli_test["group_id"].astype(str))) == 0, "Leakage: val overlaps test!"
 
-    # --- Stage A: Hybrid RRF + Cross-Encoder Reranking (reuses cached test/val; builds small 2k clean cal cache) ---
+    # --- Stage A: Hybrid RRF + Cross-Encoder Reranking (reuses cached val/test on Drive!) ---
     need_val = force or not paths["reranked_val"].exists()
     need_test = force or not paths["reranked_test"].exists()
-    need_cal = force or not paths["reranked_cal_clean"].exists()
-    if need_val or need_test or need_cal:
+    if need_val or need_test:
         faiss_index = faiss.read_index(str(paths["faiss_index"]))
         corpus_ids = np.load(paths["corpus_ids"], allow_pickle=True)
         with open(paths["bm25_pkl"], "rb") as f:
@@ -1094,14 +1095,9 @@ def main(
         reranker = CrossEncoderReranker(RERANKER_MODEL_NAME, device=device, lazy=False)
 
         rerank_cal = build_reranked_split(
-            "cal_clean", cal_xnli_df, xf_val, corpus_df, faiss_index, corpus_ids, bm25_bundle,
-            bge_model, reranker, paths["reranked_cal_clean"], device,
+            "val", xnli_val, xf_val, corpus_df, faiss_index, corpus_ids, bm25_bundle,
+            bge_model, reranker, paths["reranked_val"], device,
         )
-        if need_val:
-            build_reranked_split(
-                "val", xnli_val, xf_val, corpus_df, faiss_index, corpus_ids, bm25_bundle,
-                bge_model, reranker, paths["reranked_val"], device,
-            )
         rerank_test = build_reranked_split(
             "test", xnli_test, xf_test, corpus_df, faiss_index, corpus_ids, bm25_bundle,
             bge_model, reranker, paths["reranked_test"], device,
@@ -1109,7 +1105,7 @@ def main(
         reranker.unload()
         free_gpu(bge_model, faiss_index, bm25_bundle)
     else:
-        rerank_cal = pd.read_parquet(paths["reranked_cal_clean"])
+        rerank_cal = pd.read_parquet(paths["reranked_val"])
         rerank_test = pd.read_parquet(paths["reranked_test"])
 
     # Tune dense vs cross-encoder blend weight on clean calibration split (0 GPU cost)
