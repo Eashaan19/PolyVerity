@@ -822,21 +822,26 @@ class CrossEncoderReranker:
 
     def score_pairs(
         self,
-        queries: Sequence[str],
+        queries: str | Sequence[str],
         passages: Sequence[str],
         batch_size: int = 64,
         max_length: int = MAX_RERANKER_LEN,
         normalize_sigmoid: bool = True,
     ) -> np.ndarray:
-        """Score (query, passage) pairs; returns sigmoid-normalized [0, 1] scores or raw logits."""
-        if not queries:
+        """Score (query, passage) pairs; accepts a single query string broadcast across passages or equal-length sequences."""
+        p_list = [normalize_text(p) for p in passages]
+        if not p_list:
             return np.zeros((0,), dtype=np.float32)
+        if isinstance(queries, str):
+            q_list = [normalize_text(queries)] * len(p_list)
+        else:
+            q_list = [normalize_text(q) for q in queries]
+            if not q_list:
+                return np.zeros((0,), dtype=np.float32)
         import torch
 
         self.load()
         all_scores: list[np.ndarray] = []
-        q_list = [normalize_text(q) for q in queries]
-        p_list = [normalize_text(p) for p in passages]
 
         for start in range(0, len(q_list), batch_size):
             enc = self.tokenizer(

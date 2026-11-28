@@ -765,7 +765,7 @@ class LivePolyVerityEngine:
 
         rerank_map: dict[int, float] = {}
         if self.reranker is not None and cand_texts:
-            r_scores = self.reranker.score_pairs(norm_claim, cand_texts)
+            r_scores = self.reranker.score_pairs([norm_claim] * len(cand_texts), cand_texts)
             for idx, r_sc in zip(cand_idxs, r_scores):
                 rerank_map[idx] = float(r_sc)
 
