@@ -88,12 +88,16 @@ XFACT_LABEL_MAP: dict[str, int] = {
 
 # Models & Training Hyperparameters
 BGE_MODEL_NAME = "BAAI/bge-m3"
+RERANKER_MODEL_NAME = "BAAI/bge-reranker-v2-m3"
 VERIFIER_MODEL_NAME = "microsoft/mdeberta-v3-base"
+VERIFIER_V2_MODEL_NAME = "MoritzLaurer/mDeBERTa-v3-base-mnli-xnli"
 FALLBACK_VERIFIER_MODEL_NAME = "xlm-roberta-base"
 NLLB_MODEL_NAME = "facebook/nllb-200-distilled-600M"
 
 MAX_BGE_LEN = 512
+MAX_RERANKER_LEN = 512
 MAX_VERIFIER_LEN = 256
+HYBRID_RRF_K = 60
 
 # Data Balance & Cost Controls
 XNLI_SAVE_TRAIN_PER_LANG = 20_000
@@ -157,7 +161,9 @@ def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
     retrieved_dir = root / "retrieved"
     models_dir = root / "models"
     checkpoints_dir = models_dir / "checkpoints"
+    checkpoints_v2_dir = models_dir / "checkpoints_v2"
     mdeberta_best_dir = models_dir / "mdeberta_best"
+    mdeberta_v2_dir = models_dir / "mdeberta_v2_best"
     translations_dir = root / "translations"
     results_dir = root / "results"
 
@@ -170,7 +176,9 @@ def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
         "retrieved_dir": retrieved_dir,
         "models_dir": models_dir,
         "checkpoints_dir": checkpoints_dir,
+        "checkpoints_v2_dir": checkpoints_v2_dir,
         "mdeberta_best_dir": mdeberta_best_dir,
+        "mdeberta_v2_dir": mdeberta_v2_dir,
         "translations_dir": translations_dir,
         "results_dir": results_dir,
         # Canonical Files
@@ -193,8 +201,12 @@ def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
         "retrieved_train": retrieved_dir / "train_top5.parquet",
         "retrieved_val": retrieved_dir / "val_top5.parquet",
         "retrieved_test": retrieved_dir / "test_top5.parquet",
+        "reranked_val": retrieved_dir / "val_reranked_top5.parquet",
+        "reranked_test": retrieved_dir / "test_reranked_top5.parquet",
         "temperature_json": models_dir / "temperature.json",
         "threshold_json": models_dir / "threshold.json",
+        "temperature_v2_json": models_dir / "temperature_v2.json",
+        "threshold_v2_json": models_dir / "threshold_v2.json",
         "nllb_cache": translations_dir / "nllb_cache.parquet",
         "demo_cache": results_dir / "demo_cache.json",
         "curated_kb": Path(__file__).resolve().parent / "kb" / "curated_factual_passages.json",
@@ -213,7 +225,9 @@ def ensure_dirs(base_dir: str | Path | None = None) -> dict[str, Path]:
         "retrieved_dir",
         "models_dir",
         "checkpoints_dir",
+        "checkpoints_v2_dir",
         "mdeberta_best_dir",
+        "mdeberta_v2_dir",
         "translations_dir",
         "results_dir",
     ]
@@ -643,6 +657,206 @@ def apply_abstention(probs: np.ndarray, threshold: float) -> tuple[str, float, i
     if conf < float(threshold):
         return ABSTAIN_LABEL, conf, pred_id
     return LABEL_ID2STR[pred_id], conf, pred_id
+
+
+# ---------------------------------------------------------------------------
+# V2 Accuracy Upgrade Helpers: RRF Fusion, Cross-Encoder Reranker & Per-Lang T
+# ---------------------------------------------------------------------------
+def reciprocal_rank_fusion(
+    dense_indices: Sequence[int],
+    lexical_indices: Sequence[int],
+    rrf_k: int = HYBRID_RRF_K,
+    top_k: int = 20,
+    dense_weight: float = 1.0,
+    lexical_weight: float = 0.65,
+) -> list[int]:
+    """Fuse dense and lexical candidate index rankings using weighted Reciprocal Rank Fusion."""
+    scores: dict[int, float] = {}
+    for rank, idx in enumerate(dense_indices, start=1):
+        i = int(idx)
+        if i >= 0:
+            scores[i] = scores.get(i, 0.0) + dense_weight / (rrf_k + rank)
+    for rank, idx in enumerate(lexical_indices, start=1):
+        i = int(idx)
+        if i >= 0:
+            scores[i] = scores.get(i, 0.0) + lexical_weight / (rrf_k + rank)
+    ordered = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [idx for idx, _ in ordered[:top_k]]
+
+
+def fit_per_language_temperatures(
+    logits: np.ndarray,
+    labels: np.ndarray,
+    langs: Sequence[str],
+    min_lang_samples: int = 30,
+) -> dict[str, float]:
+    """Fit a global scalar temperature plus per-language LBFGS temperatures on validation logits."""
+    logits_arr = np.asarray(logits, dtype=np.float64)
+    labels_arr = np.asarray(labels, dtype=np.int64)
+    lang_arr = np.asarray([str(x) for x in langs])
+
+    global_t = fit_temperature_lbfgs(logits_arr, labels_arr)
+    temps: dict[str, float] = {"global": float(global_t)}
+    for lg in LANGS:
+        mask = lang_arr == lg
+        if int(np.sum(mask)) >= min_lang_samples:
+            temps[lg] = float(fit_temperature_lbfgs(logits_arr[mask], labels_arr[mask]))
+        else:
+            temps[lg] = float(global_t)
+    return temps
+
+
+def apply_per_language_temperature(
+    logits: np.ndarray,
+    langs: Sequence[str],
+    temps: dict[str, float],
+) -> np.ndarray:
+    """Apply per-language temperature scaling row-wise and return calibrated probabilities."""
+    arr = np.asarray(logits, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    default_t = float(temps.get("global", temps.get("temperature", 1.0)))
+    t_vec = np.asarray(
+        [max(float(temps.get(str(lg), default_t)), 1e-6) for lg in langs],
+        dtype=np.float64,
+    )[:, None]
+    scaled = arr / t_vec
+    scaled = scaled - np.max(scaled, axis=-1, keepdims=True)
+    exp = np.exp(scaled)
+    return exp / np.sum(exp, axis=-1, keepdims=True)
+
+
+def weighted_passage_pooling(
+    passage_probs: np.ndarray,
+    passage_scores: np.ndarray,
+    alpha: float = 4.0,
+) -> np.ndarray:
+    """Combine per-passage class probabilities weighted by softmax(alpha * relevance_score).
+
+    passage_probs: shape (N, K, 3) with optional NaN slices for missing passages.
+    passage_scores: shape (N, K) with relevance scores (NaN or -inf for missing passages).
+    """
+    probs = np.asarray(passage_probs, dtype=np.float64)
+    scores = np.asarray(passage_scores, dtype=np.float64)
+    valid = (~np.isnan(probs).any(axis=-1)) & np.isfinite(scores)
+
+    masked_scores = np.where(valid, alpha * scores, -1e9)
+    max_s = np.max(masked_scores, axis=1, keepdims=True)
+    exp_w = np.where(valid, np.exp(masked_scores - max_s), 0.0)
+    sum_w = np.sum(exp_w, axis=1, keepdims=True)
+    # Guard rows where all passages were invalid
+    weights = np.where(sum_w > 0, exp_w / np.where(sum_w > 0, sum_w, 1.0), 0.0)
+    safe_probs = np.where(valid[:, :, None], probs, 0.0)
+    pooled = np.sum(safe_probs * weights[:, :, None], axis=1)
+    row_sums = pooled.sum(axis=1, keepdims=True)
+    return np.where(row_sums > 0, pooled / np.where(row_sums > 0, row_sums, 1.0), 1.0 / 3.0)
+
+
+def permute_mnli_head_to_polyverity(model: Any) -> Any:
+    """Align MNLI/XNLI [entailment, neutral, contradiction] classifier head to PolyVerity [Supports, Refutes, NEI]."""
+    import torch
+
+    id2label = getattr(model.config, "id2label", None) or {}
+    norm_map = {int(k): str(v).strip().lower() for k, v in id2label.items()}
+    if (
+        len(norm_map) == 3
+        and "entail" in norm_map.get(0, "")
+        and "neutral" in norm_map.get(1, "")
+        and "contradict" in norm_map.get(2, "")
+    ):
+        perm = [0, 2, 1]
+        head = getattr(model, "classifier", None)
+        if head is not None and hasattr(head, "weight") and head.weight.shape[0] == 3:
+            with torch.no_grad():
+                head.weight.copy_(head.weight[perm].clone())
+                if getattr(head, "bias", None) is not None and head.bias.shape[0] == 3:
+                    head.bias.copy_(head.bias[perm].clone())
+            print("[V2] Permuted MNLI/XNLI classifier head [0:entail, 1:neutral, 2:contradict] -> [0:Supports, 1:Refutes, 2:NEI]")
+    model.config.id2label = dict(LABEL_ID2STR)
+    model.config.label2id = dict(LABEL_STR2ID)
+    return model
+
+
+class CrossEncoderReranker:
+    """Lightweight Hugging Face cross-encoder reranker wrapper for BAAI/bge-reranker-v2-m3."""
+
+    def __init__(
+        self,
+        model_name: str = RERANKER_MODEL_NAME,
+        device: str | None = None,
+        lazy: bool = True,
+    ) -> None:
+        self.model_name = model_name
+        self.device = device
+        self.tokenizer: Any = None
+        self.model: Any = None
+        if not lazy:
+            self.load()
+
+    def load(self) -> None:
+        if self.model is not None and self.tokenizer is not None:
+            return
+        import torch
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+        if self.device is None:
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        dtype = get_torch_dtype() if self.device == "cuda" else torch.float32
+        print(f"[RERANKER] Loading {self.model_name} on {self.device} ({dtype})...")
+        self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+        try:
+            self.model = AutoModelForSequenceClassification.from_pretrained(
+                self.model_name, dtype=dtype
+            ).to(self.device)
+        except TypeError:
+            self.model = AutoModelForSequenceClassification.from_pretrained(
+                self.model_name, torch_dtype=dtype
+            ).to(self.device)
+        self.model.eval()
+
+    def unload(self) -> None:
+        m, t = self.model, self.tokenizer
+        self.model = None
+        self.tokenizer = None
+        free_gpu(m, t)
+
+    def score_pairs(
+        self,
+        queries: Sequence[str],
+        passages: Sequence[str],
+        batch_size: int = 64,
+        max_length: int = MAX_RERANKER_LEN,
+        normalize_sigmoid: bool = True,
+    ) -> np.ndarray:
+        """Score (query, passage) pairs; returns sigmoid-normalized [0, 1] scores or raw logits."""
+        if not queries:
+            return np.zeros((0,), dtype=np.float32)
+        import torch
+
+        self.load()
+        all_scores: list[np.ndarray] = []
+        q_list = [normalize_text(q) for q in queries]
+        p_list = [normalize_text(p) for p in passages]
+
+        for start in range(0, len(q_list), batch_size):
+            enc = self.tokenizer(
+                q_list[start : start + batch_size],
+                p_list[start : start + batch_size],
+                padding=True,
+                truncation=True,
+                max_length=max_length,
+                return_tensors="pt",
+            ).to(self.device)
+            with torch.no_grad():
+                logits = self.model(**enc).logits.squeeze(-1).float().cpu().numpy()
+            if logits.ndim == 0:
+                logits = logits.reshape(1)
+            all_scores.append(logits)
+
+        raw = np.concatenate(all_scores, axis=0).astype(np.float32)
+        if not normalize_sigmoid:
+            return raw
+        return (1.0 / (1.0 + np.exp(-np.clip(raw, -30.0, 30.0)))).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------

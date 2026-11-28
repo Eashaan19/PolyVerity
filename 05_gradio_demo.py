@@ -7,6 +7,7 @@ import html
 import importlib
 import pickle
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,12 +17,13 @@ import pandas as pd
 
 import config as _pv_config
 
-if not hasattr(_pv_config, "select_diverse_evidences"):
+if not hasattr(_pv_config, "CrossEncoderReranker"):
     importlib.reload(_pv_config)
 
 from config import (
     ABSTAIN_LABEL,
     BGE_MODEL_NAME,
+    HYBRID_RRF_K,
     LABEL_ID2STR,
     LANGS,
     LANG_NAMES,
@@ -29,8 +31,12 @@ from config import (
     MAX_VERIFIER_LEN,
     MIN_EVIDENCE_SIMILARITY,
     NO_EVIDENCE_LABEL,
+    RERANKER_MODEL_NAME,
+    CrossEncoderReranker,
+    FastBM25Scorer,
     NLLBTranslator,
     apply_abstention,
+    apply_per_language_temperature,
     detect_lang,
     ensure_dirs,
     get_torch_dtype,
@@ -38,43 +44,51 @@ from config import (
     load_json,
     mount_drive_if_colab,
     normalize_text,
+    reciprocal_rank_fusion,
     save_json,
     select_diverse_evidences,
     softmax_np,
     sync_curated_kb_index,
     token_jaccard,
     tokenize_claim_evidence,
+    weighted_passage_pooling,
 )
 
 # 6 Curated Demo Claims (4-language scripts + space/medical facts + <0.60 relevance gate)
 CURATED_DEMO_CLAIMS: list[dict[str, str]] = [
     {
         "title": "1. Mixed-Script Hindi Health Myth (WHO ने कहा...)",
+        "pill": "HI · Hot water COVID",
         "claim": "WHO ने कहा है कि रोज़ सुबह गर्म पानी पीने से COVID-19 वायरस पूरी तरह खत्म हो जाता है।",
         "en_seed": "The World Health Organization stated that drinking hot water every morning completely cures COVID-19.",
     },
     {
         "title": "2. Russian Mixed-Script Vaccine Claim (COVID-19 вакцина)",
+        "pill": "RU · Vaccine microchips",
         "claim": "COVID-19 вакцина содержит микрочипы, которые отслеживают местоположение каждого человека.",
         "en_seed": "The COVID-19 vaccine contains microchips that track every person's location.",
     },
     {
         "title": "3. Arabic RTL Geography Fact (Oceans 71%)",
+        "pill": "AR · Oceans 71%",
         "claim": "تغطي المحيطات حوالي 71 بالمئة من سطح الأرض.",
         "en_seed": "Oceans cover about 71 percent of Earth's surface.",
     },
     {
         "title": "4. Space Myth: Great Wall Visible from the Moon",
+        "pill": "EN · Great Wall from Moon",
         "claim": "The Great Wall of China is clearly visible from the Moon with the naked eye.",
         "en_seed": "The Great Wall of China is clearly visible from the Moon with the naked eye.",
     },
     {
         "title": "5. Astronomy Fact: Brightest Star (Sirius)",
+        "pill": "EN · Sirius brightest star",
         "claim": "Sirius is the brightest star in the night sky.",
         "en_seed": "Sirius is the brightest star in the night sky.",
     },
     {
         "title": "6. Out-of-Scope Claim (< 0.60 Relevance Gate)",
+        "pill": "EN · Out-of-scope gate",
         "claim": "The purple penguins of Kepler-442b won three intergalactic chess championships last Tuesday.",
         "en_seed": "The purple penguins of Kepler-442b won three intergalactic chess championships last Tuesday.",
     },
@@ -101,9 +115,13 @@ def _build_no_evidence_result(
     min_ev: float,
     best_score: float,
     explanation: str,
+    latency_ms: float = 0.0,
+    verifier_version: str = "v1",
 ) -> dict[str, Any]:
     return {
         "mode": mode,
+        "verifier_version": verifier_version,
+        "latency_ms": round(float(latency_ms), 1),
         "claim": claim,
         "detected_lang": lang,
         "verdict": NO_EVIDENCE_LABEL,
@@ -126,6 +144,8 @@ class StubPolyVerityEngine:
     """Deterministic CPU stub engine for instant local UI layout & automated smoke tests."""
 
     mode = "stub"
+    verifier_version = "v2-stub"
+    has_reranker = True
 
     def __init__(
         self,
@@ -141,6 +161,7 @@ class StubPolyVerityEngine:
         threshold: float | None = None,
         min_evidence_score: float | None = None,
     ) -> dict[str, Any]:
+        t0 = time.perf_counter()
         tau = float(self.default_threshold if threshold is None else threshold)
         min_ev = float(
             self.default_min_evidence_score if min_evidence_score is None else min_evidence_score
@@ -164,13 +185,14 @@ class StubPolyVerityEngine:
                 "eliminated all bus",
             )
         ):
-            probs = np.array([0.05, 0.90, 0.05], dtype=np.float64)
+            probs = np.array([0.04, 0.91, 0.05], dtype=np.float64)
             if any(tok in low for tok in ("great wall", "महान दीवार", "سور الصين", "великая китайская стена")):
                 evidences = [
                     {
                         "doc_id": "kb_great_wall_moon_en",
                         "lang": "en",
                         "score": 0.871,
+                        "rerank_score": 0.962,
                         "text": "NASA confirms the Great Wall of China is not visible from the Moon with the naked eye because its width of roughly five to ten meters falls far below human visual angular resolution from 384,000 kilometers away.",
                         "localized_text": "[Stub Localized] NASA confirms the Great Wall of China is not visible from the Moon with the naked eye.",
                     },
@@ -178,6 +200,7 @@ class StubPolyVerityEngine:
                         "doc_id": "kb_great_wall_moon_ru",
                         "lang": "ru",
                         "score": 0.814,
+                        "rerank_score": 0.918,
                         "text": "Миф о том, что Великая Китайская стена видна с Луны невооружённым глазом, возник ещё в XVIII веке и опровергнут космонавтами.",
                         "localized_text": "[Stub Localized] Astronauts debunked the myth that the Great Wall is visible from the Moon.",
                     },
@@ -185,6 +208,7 @@ class StubPolyVerityEngine:
                         "doc_id": "kb_great_wall_moon_hi",
                         "lang": "hi",
                         "score": 0.782,
+                        "rerank_score": 0.884,
                         "text": "चीन के पहले अंतरिक्ष यात्री यांग लिवेई ने पुष्टि की थी कि पृथ्वी की निचली कक्षा से भी नंगी आंखों से चीन की महान दीवार दिखाई नहीं देती।",
                         "localized_text": "[Stub Localized] Taikonaut Yang Liwei confirmed the Great Wall is not visible to the naked eye even from low Earth orbit.",
                     },
@@ -195,6 +219,7 @@ class StubPolyVerityEngine:
                         "doc_id": "kb_covid_hot_water_en",
                         "lang": "en",
                         "score": 0.842,
+                        "rerank_score": 0.951,
                         "text": "The World Health Organization states that drinking hot water, tea, or warm lemon beverages does not cure COVID-19 or eliminate viral infections inside the human body.",
                         "localized_text": "[Stub Localized] Official public health guidance refutes the claim.",
                     },
@@ -202,6 +227,7 @@ class StubPolyVerityEngine:
                         "doc_id": "kb_covid_hot_water_hi",
                         "lang": "hi",
                         "score": 0.781,
+                        "rerank_score": 0.903,
                         "text": "चिकित्सा विशेषज्ञों के अनुसार गर्म पानी पीने से गले को केवल अस्थायी आराम मिलता है, लेकिन यह वायरस को नष्ट नहीं करता।",
                         "localized_text": "[Stub Localized] WHO confirms hot water does not cure viral infections.",
                     },
@@ -209,6 +235,7 @@ class StubPolyVerityEngine:
                         "doc_id": "kb_covid_vaccine_microchips_ru",
                         "lang": "ru",
                         "score": 0.735,
+                        "rerank_score": 0.865,
                         "text": "Медицинские регуляторы опровергли слухи о чипировании через вакцины от COVID-19.",
                         "localized_text": "[Stub Localized] Medical regulators debunked microchip rumors in vaccines.",
                     },
@@ -216,6 +243,15 @@ class StubPolyVerityEngine:
         elif any(
             tok in low
             for tok in (
+                "oceans",
+                "ocean",
+                "المحيطات",
+                "71",
+                "sirius",
+                "brightest star",
+                "сириус",
+                "सिरियस",
+                "الشعرى",
                 "warmest",
                 "الأكثر حرارة",
                 "antibiotic",
@@ -226,13 +262,68 @@ class StubPolyVerityEngine:
                 "cheered",
             )
         ):
-            probs = np.array([0.91, 0.03, 0.06], dtype=np.float64)
-            if any(tok in low for tok in ("antibiotic", "एंटीबायोटिक", "المضادات الحيوية", "антибиотики")):
+            probs = np.array([0.92, 0.03, 0.05], dtype=np.float64)
+            if any(tok in low for tok in ("oceans", "ocean", "المحيطات", "71")):
+                evidences = [
+                    {
+                        "doc_id": "kb_oceans_71_ar",
+                        "lang": "ar",
+                        "score": 0.896,
+                        "rerank_score": 0.971,
+                        "text": "تغطي المحيطات والبحار حوالي 71 بالمئة من إجمالي مساحة سطح كوكب الأرض وتحتوي على قرابة 97 بالمئة من مياهه.",
+                        "localized_text": "[Stub Localized] Oceans and seas cover about 71 percent of Earth's total surface area.",
+                    },
+                    {
+                        "doc_id": "kb_oceans_71_en",
+                        "lang": "en",
+                        "score": 0.864,
+                        "rerank_score": 0.946,
+                        "text": "According to NOAA, oceans cover approximately 71 percent of Earth's surface and hold about 97 percent of all water on the planet.",
+                        "localized_text": "[Stub Localized] NOAA confirms oceans cover approximately 71 percent of Earth's surface.",
+                    },
+                    {
+                        "doc_id": "kb_oceans_71_hi",
+                        "lang": "hi",
+                        "score": 0.812,
+                        "rerank_score": 0.891,
+                        "text": "पृथ्वी की सतह का लगभग 71 प्रतिशत भाग महासागरों और समुद्रों से ढका हुआ है।",
+                        "localized_text": "[Stub Localized] Roughly 71 percent of Earth's surface is covered by oceans.",
+                    },
+                ]
+            elif any(tok in low for tok in ("sirius", "brightest star", "сириус", "सिरियस", "الشعرى")):
+                evidences = [
+                    {
+                        "doc_id": "kb_sirius_brightest_en",
+                        "lang": "en",
+                        "score": 0.904,
+                        "rerank_score": 0.978,
+                        "text": "Sirius, located in the constellation Canis Major, is the brightest star in Earth's night sky with an apparent visual magnitude of -1.46.",
+                        "localized_text": "[Stub Localized] Sirius in Canis Major is the brightest star in Earth's night sky.",
+                    },
+                    {
+                        "doc_id": "kb_sirius_brightest_ru",
+                        "lang": "ru",
+                        "score": 0.841,
+                        "rerank_score": 0.931,
+                        "text": "Сириус в созвездии Большого Пса является самой яркой звездой ночного неба Земли.",
+                        "localized_text": "[Stub Localized] Sirius in Canis Major is the brightest star in Earth's night sky.",
+                    },
+                    {
+                        "doc_id": "kb_sirius_brightest_ar",
+                        "lang": "ar",
+                        "score": 0.805,
+                        "rerank_score": 0.889,
+                        "text": "يُعد نجم الشعرى اليمانية ألمع نجم في سماء الليل كما يُرى من كوكب الأرض.",
+                        "localized_text": "[Stub Localized] Sirius is the brightest star in the night sky as seen from Earth.",
+                    },
+                ]
+            elif any(tok in low for tok in ("antibiotic", "एंटीबायोटिक", "المضادات الحيوية", "антибиотики")):
                 evidences = [
                     {
                         "doc_id": "kb_antibiotics_viruses_en",
                         "lang": "en",
                         "score": 0.889,
+                        "rerank_score": 0.961,
                         "text": "Antibiotics are designed solely to kill or inhibit bacteria and do not cure viral infections such as influenza, the common cold, or COVID-19.",
                         "localized_text": "[Stub Localized] Antibiotics target bacteria and do not cure viral illnesses.",
                     },
@@ -240,6 +331,7 @@ class StubPolyVerityEngine:
                         "doc_id": "kb_antibiotics_viruses_hi",
                         "lang": "hi",
                         "score": 0.824,
+                        "rerank_score": 0.912,
                         "text": "विषाणुओं में जीवाणुओं जैसी कोशिका भित्ति नहीं होती, इसलिए एंटीबायोटिक दवाएं वायरस के प्रजनन को रोकने में पूरी तरह निष्प्रभावी रहती हैं।",
                         "localized_text": "[Stub Localized] Viruses lack bacterial cell walls, making antibiotics ineffective against viral infections.",
                     },
@@ -247,6 +339,7 @@ class StubPolyVerityEngine:
                         "doc_id": "kb_antibiotics_viruses_ar",
                         "lang": "ar",
                         "score": 0.793,
+                        "rerank_score": 0.879,
                         "text": "تحذر منظمة الصحة العالمية من تناول المضادات الحيوية لعلاج نزلات البرد الفيروسية لأنها لا تفيد المريض.",
                         "localized_text": "[Stub Localized] WHO warns against using antibiotics for viral colds.",
                     },
@@ -257,6 +350,7 @@ class StubPolyVerityEngine:
                         "doc_id": "kb_wmo_warmest_decade_en",
                         "lang": "en",
                         "score": 0.876,
+                        "rerank_score": 0.955,
                         "text": "The World Meteorological Organization confirmed that the past decade was the warmest ten-year period in the instrumental global temperature record since 1850.",
                         "localized_text": "[Stub Localized] WMO confirmed the past decade was the warmest on record.",
                     },
@@ -264,6 +358,7 @@ class StubPolyVerityEngine:
                         "doc_id": "kb_wmo_warmest_decade_ar",
                         "lang": "ar",
                         "score": 0.812,
+                        "rerank_score": 0.908,
                         "text": "سجلت تقارير المناخ الصادرة عن الأمم المتحدة ارتفاعاً متواصلاً في حرارة المحيطات وذوبان الأنهار الجليدية خلال العقد الأخير.",
                         "localized_text": "[Stub Localized] International climate reports confirm rising mean temperatures.",
                     },
@@ -271,6 +366,7 @@ class StubPolyVerityEngine:
                         "doc_id": "kb_wmo_warmest_decade_ru",
                         "lang": "ru",
                         "score": 0.764,
+                        "rerank_score": 0.869,
                         "text": "Международные метеорологические службы связывают рекордное потепление последнего десятилетия с антропогенными выбросами парниковых газов.",
                         "localized_text": "[Stub Localized] Meteorological services link the warmest decade to greenhouse gas emissions.",
                     },
@@ -289,6 +385,8 @@ class StubPolyVerityEngine:
                     f"No relevant evidence found in the index (best cross-lingual match similarity={best_score:.3f}, "
                     f"below threshold={min_ev:.2f})."
                 ),
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                verifier_version=self.verifier_version,
             )
 
         evidences = [ev for ev in evidences if ev["score"] >= min_ev]
@@ -306,6 +404,8 @@ class StubPolyVerityEngine:
                     f"No relevant evidence found in the index (best cross-lingual match similarity={best_score:.3f}, "
                     f"below threshold={min_ev:.2f})."
                 ),
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                verifier_version=self.verifier_version,
             )
 
         verdict, conf, raw_pred = apply_abstention(probs, tau)
@@ -316,6 +416,8 @@ class StubPolyVerityEngine:
         )
         return {
             "mode": "stub",
+            "verifier_version": self.verifier_version,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "claim": norm_claim,
             "detected_lang": lang,
             "verdict": verdict,
@@ -379,24 +481,40 @@ class StubPolyVerityEngine:
 # Live Engine (Actual Trained Pipeline + Incremental KB Sync + Real Cache)
 # ---------------------------------------------------------------------------
 class LivePolyVerityEngine:
-    """Real GPU/CPU inference engine loading FAISS + BGE-M3 + calibrated mDeBERTa + NLLB + B1b."""
+    """Real GPU/CPU inference engine loading FAISS + BGE-M3 + Reranker + calibrated mDeBERTa (V2 or V1) + NLLB + B1b."""
 
     mode = "live"
 
-    def __init__(self, paths: dict[str, Path] | None = None, use_cache: bool = True) -> None:
+    def __init__(
+        self,
+        paths: dict[str, Path] | None = None,
+        use_cache: bool = True,
+        use_reranker: bool = True,
+    ) -> None:
         self.paths = paths or ensure_dirs()
         self.use_cache = use_cache
         self.default_min_evidence_score = MIN_EVIDENCE_SIMILARITY
         self.kb_updated = False
+
+        # Auto-detect non-destructive V2 upgrade (Step 07); seamlessly fall back to V1 if not yet trained
+        has_v2 = (
+            (self.paths["mdeberta_v2_dir"] / "config.json").exists()
+            and self.paths["temperature_v2_json"].exists()
+            and self.paths["threshold_v2_json"].exists()
+        )
+        self.verifier_version = "v2" if has_v2 else "v1"
+        verifier_dir = self.paths["mdeberta_v2_dir"] if has_v2 else self.paths["mdeberta_best_dir"]
+        temp_path = self.paths["temperature_v2_json"] if has_v2 else self.paths["temperature_json"]
+        thresh_path = self.paths["threshold_v2_json"] if has_v2 else self.paths["threshold_json"]
 
         # Verify required trained artifacts exist BEFORE importing heavy ML deps (never fall back to mocks!)
         required = [
             self.paths["corpus"],
             self.paths["faiss_index"],
             self.paths["corpus_ids"],
-            self.paths["mdeberta_best_dir"] / "config.json",
-            self.paths["temperature_json"],
-            self.paths["threshold_json"],
+            verifier_dir / "config.json",
+            temp_path,
+            thresh_path,
             self.paths["tfidf_lr_bm25"],
             self.paths["bm25_pkl"],
         ]
@@ -414,7 +532,6 @@ class LivePolyVerityEngine:
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-
         dtype = get_torch_dtype() if self.device == "cuda" else torch.float32
         self.bge_model = SentenceTransformer(
             BGE_MODEL_NAME,
@@ -433,30 +550,53 @@ class LivePolyVerityEngine:
 
         self.faiss_index = faiss.read_index(str(self.paths["faiss_index"]))
         self.corpus_ids = np.load(self.paths["corpus_ids"], allow_pickle=True)
+        self.doc_id_to_idx = {str(did): i for i, did in enumerate(self.corpus_ids)}
 
-        self.temperature = float(load_json(self.paths["temperature_json"])["temperature"])
-        self.default_threshold = float(load_json(self.paths["threshold_json"])["threshold"])
+        temp_payload = load_json(temp_path)
+        self.temperature = float(temp_payload["temperature"])
+        self.selected_mode = str(temp_payload.get("selected_mode", "top1"))
+        self.top1_temps: dict[str, float] = temp_payload.get(
+            "top1_temperatures",
+            temp_payload.get("per_lang_temperatures", {"global": self.temperature}),
+        )
+        self.best3_temps: dict[str, float] = temp_payload.get("best3_temperatures", self.top1_temps)
+        self.default_threshold = float(load_json(thresh_path)["threshold"])
 
         self.b1b = joblib.load(self.paths["tfidf_lr_bm25"])
         with open(self.paths["bm25_pkl"], "rb") as f:
             bm25_bundle = pickle.load(f)
         self.bm25 = bm25_bundle["bm25"]
         self.bm25_doc_ids = bm25_bundle["doc_ids"]
+        self.bm25_fast = FastBM25Scorer(self.bm25)
 
-        self.verifier_tok = AutoTokenizer.from_pretrained(self.paths["mdeberta_best_dir"])
-        self.verifier_model = AutoModelForSequenceClassification.from_pretrained(
-            self.paths["mdeberta_best_dir"]
-        ).to(self.device)
+        self.verifier_tok = AutoTokenizer.from_pretrained(verifier_dir)
+        self.verifier_model = AutoModelForSequenceClassification.from_pretrained(verifier_dir).to(self.device)
         self.verifier_model.eval()
 
-        # VRAM-aware NLLB loading: eager on L4 (>=20 GB), lazy on T4/CPU
+        # VRAM-aware loading: eager on L4 (>=20 GB), lazy on T4/CPU
         vram = get_vram_gb()
-        eager_nllb = vram >= 20.0
-        print(f"[LIVE] GPU VRAM={vram:.1f} GB -> NLLB eager load={eager_nllb}")
+        eager_aux = vram >= 20.0
+        self.reranker: CrossEncoderReranker | None = None
+        if use_reranker:
+            try:
+                self.reranker = CrossEncoderReranker(
+                    RERANKER_MODEL_NAME,
+                    device=self.device,
+                    lazy=not eager_aux,
+                )
+            except Exception as exc:
+                print(f"[LIVE] Cross-encoder reranker unavailable ({exc}); continuing with BGE-M3 dense ranking.")
+                self.reranker = None
+        self.has_reranker = self.reranker is not None
+        print(
+            f"[LIVE] Verifier={self.verifier_version.upper()} ({self.selected_mode}) | "
+            f"Reranker={self.has_reranker} | GPU VRAM={vram:.1f} GB -> eager_aux={eager_aux}"
+        )
+
         self.nllb = NLLBTranslator(
             cache_path=self.paths["nllb_cache"],
             device=self.device,
-            lazy=not eager_nllb,
+            lazy=not eager_aux,
         )
 
         self.demo_cache: dict[str, Any] = {"tab1": {}, "tab2": {}}
@@ -469,20 +609,32 @@ class LivePolyVerityEngine:
         if self.kb_updated and self.use_cache:
             self.build_demo_cache()
 
-    def _run_verifier(self, claim: str, evidence: str) -> np.ndarray:
+    def _run_verifier_logits(self, claim: str, evidences: list[str]) -> np.ndarray:
         import torch
 
+        cleaned = [_clean_snippet(e) or str(e) for e in evidences]
         enc = tokenize_claim_evidence(
             self.verifier_tok,
-            [claim],
-            [evidence],
+            [claim] * len(cleaned),
+            cleaned,
             max_length=MAX_VERIFIER_LEN,
             padding=True,
             return_tensors="pt",
         ).to(self.device)
         with torch.no_grad():
-            logits = self.verifier_model(**enc).logits.float().cpu().numpy()
-        return softmax_np(logits, temperature=self.temperature)[0]
+            return self.verifier_model(**enc).logits.float().cpu().numpy()
+
+    def _run_verifier(self, claim: str, evidences: list[str], lang: str, rerank_scores: list[float]) -> np.ndarray:
+        logits = self._run_verifier_logits(claim, evidences)
+        if self.selected_mode == "weighted_top3" and len(evidences) > 1:
+            per_probs = apply_per_language_temperature(logits, [lang] * len(evidences), self.top1_temps)
+            r_arr = np.asarray(rerank_scores[: len(evidences)], dtype=np.float64)[None, :]
+            return weighted_passage_pooling(per_probs[None, :, :], r_arr, alpha=4.0)[0]
+        if self.selected_mode == "best3_recal" and len(evidences) > 1:
+            per_probs = apply_per_language_temperature(logits, [lang] * len(evidences), self.top1_temps)
+            best_idx = int(np.argmax(per_probs.max(axis=1)))
+            return apply_per_language_temperature(logits[best_idx : best_idx + 1], [lang], self.best3_temps)[0]
+        return apply_per_language_temperature(logits[0:1], [lang], self.top1_temps)[0]
 
     def fact_check(
         self,
@@ -491,6 +643,7 @@ class LivePolyVerityEngine:
         min_evidence_score: float | None = None,
         bypass_cache: bool = False,
     ) -> dict[str, Any]:
+        t0 = time.perf_counter()
         tau = float(self.default_threshold if threshold is None else threshold)
         min_ev = float(
             self.default_min_evidence_score if min_evidence_score is None else min_evidence_score
@@ -499,37 +652,41 @@ class LivePolyVerityEngine:
 
         if not bypass_cache and self.use_cache and norm_claim in self.demo_cache.get("tab1", {}):
             cached = dict(self.demo_cache["tab1"][norm_claim])
-            evs = cached.get("evidences", [])
-            cached_best = float(
-                cached.get("best_evidence_score", evs[0]["score"] if evs else 0.0)
-            )
-            if cached_best < min_ev:
-                lang_c = cached.get("detected_lang", detect_lang(norm_claim))
-                en_expl = (
-                    f"Detected language: {LANG_NAMES.get(lang_c, lang_c)} ({lang_c}). "
-                    f"No relevant evidence found in the index (best cross-lingual match similarity={cached_best:.3f}, "
-                    f"below the {min_ev:.2f} relevance threshold)."
+            if cached.get("verifier_version", "v1") == self.verifier_version:
+                evs = cached.get("evidences", [])
+                cached_best = float(
+                    cached.get("best_evidence_score", evs[0]["score"] if evs else 0.0)
                 )
-                return _build_no_evidence_result(
-                    mode="live",
-                    claim=norm_claim,
-                    lang=lang_c,
-                    tau=tau,
-                    min_ev=min_ev,
-                    best_score=cached_best,
-                    explanation=en_expl,
-                )
-            if not cached.get("no_relevant_evidence", False):
-                probs = np.array([cached["probabilities"][LABEL_ID2STR[i]] for i in range(3)], dtype=np.float64)
-                verdict, conf, raw_pred = apply_abstention(probs, tau)
-                cached["verdict"] = verdict
-                cached["confidence"] = conf
-                cached["raw_pred_label"] = LABEL_ID2STR[raw_pred]
-                cached["threshold"] = tau
-                cached["min_evidence_score"] = min_ev
-                cached["best_evidence_score"] = cached_best
-                cached["no_relevant_evidence"] = False
-                return cached
+                if cached_best < min_ev:
+                    lang_c = cached.get("detected_lang", detect_lang(norm_claim))
+                    en_expl = (
+                        f"Detected language: {LANG_NAMES.get(lang_c, lang_c)} ({lang_c}). "
+                        f"No relevant evidence found in the index (best cross-lingual match similarity={cached_best:.3f}, "
+                        f"below the {min_ev:.2f} relevance threshold)."
+                    )
+                    return _build_no_evidence_result(
+                        mode="live",
+                        claim=norm_claim,
+                        lang=lang_c,
+                        tau=tau,
+                        min_ev=min_ev,
+                        best_score=cached_best,
+                        explanation=en_expl,
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        verifier_version=self.verifier_version,
+                    )
+                if not cached.get("no_relevant_evidence", False):
+                    probs = np.array([cached["probabilities"][LABEL_ID2STR[i]] for i in range(3)], dtype=np.float64)
+                    verdict, conf, raw_pred = apply_abstention(probs, tau)
+                    cached["verdict"] = verdict
+                    cached["confidence"] = conf
+                    cached["raw_pred_label"] = LABEL_ID2STR[raw_pred]
+                    cached["threshold"] = tau
+                    cached["min_evidence_score"] = min_ev
+                    cached["best_evidence_score"] = cached_best
+                    cached["no_relevant_evidence"] = False
+                    cached["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+                    return cached
 
         lang = detect_lang(norm_claim)
         q_emb = self.bge_model.encode(
@@ -538,53 +695,17 @@ class LivePolyVerityEngine:
             show_progress_bar=False,
             convert_to_numpy=True,
         ).astype(np.float32)
-        scores, idxs = self.faiss_index.search(q_emb, 25)
+        dense_scores, dense_idxs = self.faiss_index.search(q_emb, 25)
+        dense_score_map = {
+            int(idx): float(sc) for idx, sc in zip(dense_idxs[0], dense_scores[0]) if int(idx) >= 0
+        }
+        best_dense_score = float(dense_scores[0][0]) if len(dense_scores[0]) else 0.0
 
-        raw_selected, best_score = select_diverse_evidences(
-            scores_1d=scores[0],
-            idxs_1d=idxs[0],
-            corpus_ids=self.corpus_ids,
-            doc_text_map=self.doc_text_map,
-            doc_lang_map=self.doc_lang_map,
-            faiss_index=self.faiss_index,
-            min_score=min_ev,
-            top_k=5,
-        )
-
-        evidences: list[dict[str, Any]] = []
-        top_texts: list[str] = []
-        for cand in raw_selected:
-            txt = cand["text"]
-            ev_lang = cand["lang"]
-            loc_txt = txt if ev_lang == lang else self.nllb.translate(txt, src_lang=ev_lang, tgt_lang=lang)
-            if any(token_jaccard(loc_txt, prev["localized_text"]) >= 0.75 for prev in evidences):
-                continue
-            evidences.append(
-                {
-                    "doc_id": cand["doc_id"],
-                    "lang": ev_lang,
-                    "score": cand["score"],
-                    "text": txt,
-                    "localized_text": loc_txt,
-                }
-            )
-            top_texts.append(txt)
-            if len(evidences) >= 3:
-                break
-
-        # Put the most trusted relevant passage first: it is the one the verifier judges (top-1).
-        if evidences:
-            def _trust_rank(i: int) -> float:
-                bonus = KB_TRUST_BONUS if str(evidences[i]["doc_id"]).startswith("kb_") else 0.0
-                return -(float(evidences[i]["score"]) + bonus)
-            order = sorted(range(len(evidences)), key=_trust_rank)
-            evidences = [evidences[i] for i in order]
-            top_texts = [top_texts[i] for i in order]
-
-        if not evidences:
+        # Early out-of-scope relevance gate on BGE-M3 semantic similarity
+        if best_dense_score < min_ev:
             en_expl = (
                 f"Detected language: {LANG_NAMES.get(lang, lang)} ({lang}). "
-                f"No relevant evidence found in the index (best cross-lingual match similarity={best_score:.3f}, "
+                f"No relevant evidence found in the index (best cross-lingual match similarity={best_dense_score:.3f}, "
                 f"below the {min_ev:.2f} relevance threshold)."
             )
             localized_expl = en_expl if lang == "en" else self.nllb.translate(en_expl, src_lang="en", tgt_lang=lang)
@@ -594,24 +715,148 @@ class LivePolyVerityEngine:
                 lang=lang,
                 tau=tau,
                 min_ev=min_ev,
-                best_score=best_score,
+                best_score=best_dense_score,
                 explanation=localized_expl if lang == "en" else f"{localized_expl}\n\n[EN] {en_expl}",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                verifier_version=self.verifier_version,
             )
 
-        # Judge the single most relevant passage (matches single-premise NLI training);
-        # passages #2-#3 are still displayed as context.
-        probs = self._run_verifier(norm_claim, top_texts[0])
+        # Hybrid RRF (BGE-M3 dense top-20 + FastBM25 top-20) -> Cross-Encoder Rerank top-15
+        toks = re.findall(r"\w+", norm_claim.lower(), flags=re.UNICODE)
+        bm_top_raw = self.bm25_fast.topk_indices([toks], k=20)[0]
+        bm_corpus_idxs = [
+            self.doc_id_to_idx[str(self.bm25_doc_ids[j])]
+            for j in bm_top_raw
+            if str(self.bm25_doc_ids[j]) in self.doc_id_to_idx
+        ]
+        fused_idxs = reciprocal_rank_fusion(
+            [int(i) for i in dense_idxs[0][:20] if int(i) >= 0],
+            bm_corpus_idxs,
+            rrf_k=HYBRID_RRF_K,
+            top_k=15,
+        )
+
+        # Compute dense cosine score for every fused candidate & filter to semantically relevant candidates
+        cand_idxs: list[int] = []
+        cand_dense: list[float] = []
+        cand_texts: list[str] = []
+        q_vec = q_emb[0]
+        for idx in fused_idxs:
+            d_sc = dense_score_map.get(idx)
+            if d_sc is None:
+                try:
+                    d_sc = float(np.dot(q_vec, self.faiss_index.reconstruct(int(idx))))
+                except Exception:
+                    d_sc = 0.0
+            if d_sc < min_ev - 0.05:
+                continue
+            did = str(self.corpus_ids[idx])
+            txt = self.doc_text_map.get(did, "")
+            if txt:
+                cand_idxs.append(idx)
+                cand_dense.append(d_sc)
+                cand_texts.append(txt)
+
+        if not cand_idxs:
+            cand_idxs = [int(i) for i in dense_idxs[0] if int(i) >= 0]
+            cand_dense = [float(s) for s in dense_scores[0][: len(cand_idxs)]]
+            cand_texts = [self.doc_text_map.get(str(self.corpus_ids[i]), "") for i in cand_idxs]
+
+        rerank_map: dict[int, float] = {}
+        if self.reranker is not None and cand_texts:
+            r_scores = self.reranker.score_pairs(norm_claim, cand_texts)
+            for idx, r_sc in zip(cand_idxs, r_scores):
+                rerank_map[idx] = float(r_sc)
+
+        # Combine reranker + dense + curated KB trust bonus for ranking, then deduplicate via select_diverse_evidences
+        blended_pairs: list[tuple[float, int, float]] = []
+        for idx, d_sc in zip(cand_idxs, cand_dense):
+            did = str(self.corpus_ids[idx])
+            kb_bonus = KB_TRUST_BONUS if did.startswith("kb_") else 0.0
+            if idx in rerank_map:
+                rank_sc = 0.65 * rerank_map[idx] + 0.35 * d_sc + kb_bonus
+            else:
+                rank_sc = d_sc + kb_bonus
+            blended_pairs.append((rank_sc, idx, d_sc))
+        blended_pairs.sort(key=lambda x: -x[0])
+
+        sorted_scores = [p[0] for p in blended_pairs]
+        sorted_idxs = [p[1] for p in blended_pairs]
+        dense_lookup = {p[1]: p[2] for p in blended_pairs}
+
+        raw_selected, _ = select_diverse_evidences(
+            scores_1d=sorted_scores,
+            idxs_1d=sorted_idxs,
+            corpus_ids=self.corpus_ids,
+            doc_text_map=self.doc_text_map,
+            doc_lang_map=self.doc_lang_map,
+            faiss_index=self.faiss_index,
+            min_score=0.0,
+            top_k=5,
+        )
+
+        evidences: list[dict[str, Any]] = []
+        top_texts: list[str] = []
+        top_rscores: list[float] = []
+        for cand in raw_selected:
+            txt = cand["text"]
+            ev_lang = cand["lang"]
+            idx_c = int(cand["index"])
+            d_sc = float(dense_lookup.get(idx_c, best_dense_score))
+            r_sc = rerank_map.get(idx_c)
+            disp_sc = float(min(1.0, max(d_sc, r_sc if r_sc is not None else d_sc)))
+            loc_txt = txt if ev_lang == lang else self.nllb.translate(txt, src_lang=ev_lang, tgt_lang=lang)
+            if any(token_jaccard(loc_txt, prev["localized_text"]) >= 0.75 for prev in evidences):
+                continue
+            ev_item: dict[str, Any] = {
+                "doc_id": cand["doc_id"],
+                "lang": ev_lang,
+                "score": disp_sc,
+                "dense_score": d_sc,
+                "text": txt,
+                "localized_text": loc_txt,
+            }
+            if r_sc is not None:
+                ev_item["rerank_score"] = float(r_sc)
+            evidences.append(ev_item)
+            top_texts.append(txt)
+            top_rscores.append(float(r_sc if r_sc is not None else d_sc))
+            if len(evidences) >= 3:
+                break
+
+        if not evidences:
+            en_expl = (
+                f"Detected language: {LANG_NAMES.get(lang, lang)} ({lang}). "
+                f"No relevant evidence found in the index (best cross-lingual match similarity={best_dense_score:.3f}, "
+                f"below the {min_ev:.2f} relevance threshold)."
+            )
+            localized_expl = en_expl if lang == "en" else self.nllb.translate(en_expl, src_lang="en", tgt_lang=lang)
+            return _build_no_evidence_result(
+                mode="live",
+                claim=norm_claim,
+                lang=lang,
+                tau=tau,
+                min_ev=min_ev,
+                best_score=best_dense_score,
+                explanation=localized_expl if lang == "en" else f"{localized_expl}\n\n[EN] {en_expl}",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                verifier_version=self.verifier_version,
+            )
+
+        probs = self._run_verifier(norm_claim, top_texts, lang=lang, rerank_scores=top_rscores)
         verdict, conf, raw_pred = apply_abstention(probs, tau)
 
         en_expl = (
             f"Detected language: {LANG_NAMES.get(lang, lang)} ({lang}). "
-            f"Top cross-lingual evidence ({evidences[0]['lang']}) similarity={evidences[0]['score']:.3f}. "
-            f"Calibrated verdict: {verdict} ({conf:.1%} confidence, threshold={tau:.2f})."
+            f"Top cross-lingual evidence ({evidences[0]['lang']}) relevance={evidences[0]['score']:.3f}. "
+            f"Calibrated verdict ({self.verifier_version.upper()}): {verdict} ({conf:.1%} confidence, threshold={tau:.2f})."
         )
         localized_expl = en_expl if lang == "en" else self.nllb.translate(en_expl, src_lang="en", tgt_lang=lang)
 
         return {
             "mode": "live",
+            "verifier_version": self.verifier_version,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "claim": norm_claim,
             "detected_lang": lang,
             "verdict": verdict,
@@ -619,7 +864,7 @@ class LivePolyVerityEngine:
             "confidence": conf,
             "threshold": tau,
             "min_evidence_score": min_ev,
-            "best_evidence_score": float(evidences[0]["score"]),
+            "best_evidence_score": float(best_dense_score),
             "no_relevant_evidence": False,
             "probabilities": {LABEL_ID2STR[i]: float(probs[i]) for i in range(3)},
             "evidences": evidences,
@@ -640,7 +885,10 @@ class LivePolyVerityEngine:
         norm_en = normalize_text(en_claim)
         if not bypass_cache and self.use_cache and norm_en in self.demo_cache.get("tab2", {}):
             cached_t2 = dict(self.demo_cache["tab2"][norm_en])
-            if abs(float(cached_t2.get("min_evidence_score", MIN_EVIDENCE_SIMILARITY)) - min_ev) < 1e-6:
+            if (
+                cached_t2.get("verifier_version", "v1") == self.verifier_version
+                and abs(float(cached_t2.get("min_evidence_score", MIN_EVIDENCE_SIMILARITY)) - min_ev) < 1e-6
+            ):
                 return cached_t2
 
         rows = []
@@ -649,8 +897,7 @@ class LivePolyVerityEngine:
             res = self.fact_check(tr_claim, threshold=tau, min_evidence_score=min_ev, bypass_cache=True)
 
             toks = re.findall(r"\w+", tr_claim.lower(), flags=re.UNICODE)
-            bm_scores = self.bm25.get_scores(toks)
-            top3 = np.argsort(bm_scores)[::-1][:3]
+            top3 = self.bm25_fast.topk_indices([toks], k=3)[0]
             bm_ev = " ||| ".join(self.doc_text_map.get(self.bm25_doc_ids[j], "") for j in top3)
             b1b_pred = LABEL_ID2STR[int(self.b1b.predict([f"{tr_claim} [SEP] {bm_ev}"])[0])]
 
@@ -672,6 +919,7 @@ class LivePolyVerityEngine:
         b1b_set = {r["b1b_verdict"] for r in rows}
         return {
             "mode": "live",
+            "verifier_version": self.verifier_version,
             "min_evidence_score": min_ev,
             "rows": rows,
             "ours_consistent": len(ours_set) == 1,
@@ -699,33 +947,50 @@ class LivePolyVerityEngine:
 # Cards use Gradio's own CSS variables so text stays readable in light AND dark mode.
 UI_CSS = """
 .pv-wrap {font-family: inherit; color: var(--body-text-color);}
-.pv-card {border: 1px solid var(--border-color-primary); border-radius: 14px; padding: 18px 20px;
-          background: var(--block-background-fill); margin-bottom: 12px;}
+.pv-hero {padding: 6px 0 12px;}
+.pv-title {font-size: 30px; font-weight: 850; letter-spacing: -.5px; margin: 0 0 6px;
+           display: flex; align-items: center; gap: 10px; flex-wrap: wrap;}
+.pv-tagline {font-size: 15px; color: var(--body-text-color-subdued); margin: 0 0 10px; max-width: 780px; line-height: 1.45;}
+.pv-pills {display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 4px;}
+.pv-pill {display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700;
+          padding: 4px 11px; border-radius: 999px; border: 1px solid var(--border-color-primary);
+          background: var(--block-background-fill); color: var(--body-text-color);}
+.pv-pill.accent {background: var(--color-accent-soft); border-color: var(--color-accent);}
+.pv-card {border: 1px solid var(--border-color-primary); border-radius: 16px; padding: 18px 20px;
+          background: var(--block-background-fill); margin-bottom: 12px;
+          box-shadow: 0 1px 3px rgba(0,0,0,0.04);}
 .pv-verdict {border-width: 2px;}
-.pv-row {display: flex; align-items: center; gap: 14px; flex-wrap: wrap;}
+.pv-row {display: flex; align-items: center; gap: 10px; flex-wrap: wrap;}
 .pv-badge {display: inline-flex; align-items: center; gap: 8px; color: #fff; font-weight: 800;
-           font-size: 22px; letter-spacing: .5px; padding: 8px 18px; border-radius: 999px;}
-.pv-sub {font-size: 15px; line-height: 1.45; margin: 10px 0 4px;}
+           font-size: 20px; letter-spacing: .5px; padding: 8px 18px; border-radius: 999px;}
+.pv-sub {font-size: 15px; line-height: 1.5; margin: 10px 0 4px;}
 .pv-meta {font-size: 13px; color: var(--body-text-color-subdued); margin-top: 8px;}
 .pv-meter {position: relative; height: 12px; border-radius: 999px; background: var(--border-color-primary);
            overflow: visible; margin: 14px 0 4px;}
-.pv-meter > .fill {height: 12px; border-radius: 999px;}
+.pv-meter > .fill {height: 12px; border-radius: 999px; transition: width .25s ease;}
 .pv-meter > .tick {position: absolute; top: -5px; width: 2px; height: 22px; background: var(--body-text-color);}
 .pv-meter-lbl {display: flex; justify-content: space-between; font-size: 12px;
                color: var(--body-text-color-subdued);}
-.pv-claim {font-size: 16px; font-weight: 600; margin: 12px 0 0;}
+.pv-claim {font-size: 17px; font-weight: 650; margin: 12px 0 0; line-height: 1.4;}
 .pv-chip {display: inline-block; font-size: 12px; font-weight: 700; padding: 3px 9px; border-radius: 999px;
           border: 1px solid var(--border-color-primary); color: var(--body-text-color);}
 .pv-chip.used {background: var(--color-accent-soft); border-color: var(--color-accent);}
-.pv-ev-text {font-size: 15px; line-height: 1.5; margin: 10px 0 6px;}
+.pv-ev-text {font-size: 15px; line-height: 1.55; margin: 10px 0 6px;}
 .pv-ev-tr {font-size: 13px; color: var(--body-text-color-subdued); border-left: 3px solid var(--border-color-primary);
            padding-left: 10px; margin-top: 6px;}
-.pv-rel {display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--body-text-color-subdued);}
+.pv-rel {display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--body-text-color-subdued); margin-left: auto;}
 .pv-rel > .bar {width: 70px; height: 6px; border-radius: 999px; background: var(--border-color-primary); overflow: hidden;}
 .pv-rel > .bar > i {display: block; height: 6px; background: var(--color-accent);}
-.pv-h {font-size: 14px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px;
+.pv-h {font-size: 13px; font-weight: 750; text-transform: uppercase; letter-spacing: .7px;
        color: var(--body-text-color-subdued); margin: 18px 0 8px;}
-.pv-grid {display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px;}
+.pv-grid {display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 12px;}
+.pv-steps {display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-top: 6px;}
+.pv-step {border: 1px dashed var(--border-color-primary); border-radius: 14px; padding: 14px 16px;
+          background: var(--block-background-fill);}
+.pv-step-n {font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .7px;
+            color: var(--color-accent); margin-bottom: 4px;}
+.pv-step-t {font-size: 14px; font-weight: 700; margin-bottom: 4px;}
+.pv-step-d {font-size: 13px; color: var(--body-text-color-subdued); line-height: 1.4;}
 .pv-lang {font-size: 13px; font-weight: 800; text-transform: uppercase; letter-spacing: .6px;
           color: var(--body-text-color-subdued);}
 .pv-small-badge {display: inline-block; color: #fff; font-weight: 800; font-size: 13px; padding: 4px 11px;
@@ -733,7 +998,22 @@ UI_CSS = """
 .pv-summary {display: grid; grid-template-columns: 1fr 1fr; gap: 12px;}
 .pv-big {font-size: 30px; font-weight: 800;}
 details.pv-more summary {cursor: pointer; font-size: 13px; color: var(--body-text-color-subdued); margin-top: 10px;}
+.pv-quick-lbl {font-size: 12px; font-weight: 700; color: var(--body-text-color-subdued); margin: 2px 0 4px;}
 """
+
+EMPTY_STATE_HTML = (
+    "<div class='pv-wrap'><div class='pv-steps'>"
+    "<div class='pv-step'><div class='pv-step-n'>Step 1</div>"
+    "<div class='pv-step-t'>Enter a claim in any script</div>"
+    "<div class='pv-step-d'>Type or click a 1-click example in English, Hindi (Devanagari), Arabic (RTL), or Russian (Cyrillic).</div></div>"
+    "<div class='pv-step'><div class='pv-step-n'>Step 2</div>"
+    "<div class='pv-step-t'>Cross-lingual search &amp; rerank</div>"
+    "<div class='pv-step-d'>BGE-M3 + hybrid RRF + multilingual cross-encoder search all 4 languages directly with no pre-translation.</div></div>"
+    "<div class='pv-step'><div class='pv-step-n'>Step 3</div>"
+    "<div class='pv-step-t'>Calibrated verdict or abstention</div>"
+    "<div class='pv-step-d'>Returns Supports / Refutes / NEI with calibrated confidence — or safely abstains when evidence is missing or unsure.</div></div>"
+    "</div></div>"
+)
 
 VERDICT_ICON = {"Supports": "✓", "Refutes": "✗", "Not Enough Info": "?", ABSTAIN_LABEL: "~", NO_EVIDENCE_LABEL: "∅"}
 VERDICT_SHORT = {ABSTAIN_LABEL: "UNVERIFIED", NO_EVIDENCE_LABEL: "NO EVIDENCE FOUND"}
@@ -779,13 +1059,16 @@ def _render_verdict_html(res: dict[str, Any]) -> str:
     lang = res["detected_lang"]
     dir_attr = "rtl" if lang == "ar" else "ltr"
     lang_name = LANG_NAMES.get(lang, lang)
+    ver_tag = str(res.get("verifier_version", "v1")).upper()
+    lat_ms = float(res.get("latency_ms", 0.0))
+    lat_bit = f" · {ver_tag} · {lat_ms:.0f} ms" if lat_ms > 0 else f" · {ver_tag}"
 
     if res.get("no_relevant_evidence"):
         best_sc = float(res.get("best_evidence_score", 0.0))
         min_ev = float(res.get("min_evidence_score", MIN_EVIDENCE_SIMILARITY))
         meter = ""
         meta = (f"Detected language: <b>{html.escape(lang_name)}</b> · best match relevance "
-                f"<b>{best_sc:.2f}</b>, needs {min_ev:.2f}")
+                f"<b>{best_sc:.2f}</b>, needs {min_ev:.2f}{html.escape(lat_bit)}")
         scores = ""
     else:
         conf, tau = float(res["confidence"]), float(res["threshold"])
@@ -798,7 +1081,7 @@ def _render_verdict_html(res: dict[str, Any]) -> str:
         ev0 = res["evidences"][0] if res.get("evidences") else None
         ev_bit = (f" · judged against <b>{html.escape(LANG_NAMES.get(ev0['lang'], ev0['lang']))}</b> evidence "
                   f"(relevance {ev0['score']:.2f})") if ev0 else ""
-        meta = f"Detected language: <b>{html.escape(lang_name)}</b>{ev_bit}"
+        meta = f"Detected language: <b>{html.escape(lang_name)}</b>{ev_bit}{html.escape(lat_bit)}"
         rows = "".join(
             f"<div class='pv-meter-lbl' style='margin-top:6px;'><span>{html.escape(k)}</span><span>{v:.1%}</span></div>"
             f"<div class='pv-meter' style='height:6px;margin:3px 0 0;'><div class='fill' style='height:6px;width:{v * 100:.1f}%;"
@@ -844,17 +1127,23 @@ def _render_evidence_html(
         tr_dir = "rtl" if user_lang == "ar" else "ltr"
         tr_html = (f"<div dir='{tr_dir}' class='pv-ev-tr'>Translated to {html.escape(LANG_NAMES.get(user_lang, user_lang))}: "
                    f"{html.escape(loc)}</div>") if show_tr else ""
-        used = "<span class='pv-chip used'>Used for the verdict</span>" if idx == 1 else ""
+        used = "<span class='pv-chip used'>Primary evidence</span>" if idx == 1 else ""
         score = float(ev["score"])
+        rerank_chip = (
+            f"<span class='pv-chip'>Reranker {float(ev['rerank_score']):.2f}</span>"
+            if ev.get("rerank_score") is not None
+            else ""
+        )
         cards.append(
             f"<div class='pv-card'><div class='pv-row'>{used}"
             f"<span class='pv-chip'>{html.escape(ev['lang'].upper())} · {html.escape(LANG_NAMES.get(ev['lang'], ev['lang']))}</span>"
             f"<span class='pv-chip'>{html.escape(_source_label(source_map.get(str(ev.get('doc_id')), '')))}</span>"
+            f"{rerank_chip}"
             f"<span class='pv-rel'>relevance <span class='bar'><i style='width:{max(0.0, min(score, 1.0)) * 100:.0f}%'></i></span>"
             f"<b>{score:.2f}</b></span></div>"
             f"<div dir='{dir_ev}' class='pv-ev-text'>{html.escape(text)}</div>{tr_html}</div>"
         )
-    return f"<div class='pv-wrap'><div class='pv-h'>Evidence found ({len(evidences)})</div>{''.join(cards)}</div>"
+    return f"<div class='pv-wrap'><div class='pv-h'>Cross-lingual evidence ({len(evidences)})</div>{''.join(cards)}</div>"
 
 
 def _render_stress_html(out: dict[str, Any]) -> str:
@@ -866,6 +1155,8 @@ def _render_stress_html(out: dict[str, Any]) -> str:
     ours_labels = [r["ours_verdict"] if r["ours_verdict"] == NO_EVIDENCE_LABEL else r["ours_raw_label"] for r in rows]
     base_labels = [r["b1b_verdict"] for r in rows]
     n_ours, n_base, n = agree(ours_labels), agree(base_labels), len(rows)
+    ver_lbl = str(out.get("verifier_version", "v1")).upper()
+    ours_sub = "BGE-M3 + Reranker + mDeBERTa V2" if ver_lbl.startswith("V2") else "BGE-M3 retrieval + mDeBERTa"
 
     def summary(title: str, k: int, sub: str) -> str:
         ok = k == n
@@ -875,7 +1166,7 @@ def _render_stress_html(out: dict[str, Any]) -> str:
                 f"<div class='pv-big' style='color:{col};'>{k}/{n} agree {'✓' if ok else '✗'}</div>"
                 f"<div class='pv-meta'>{html.escape(sub)}</div></div>")
 
-    head = (f"<div class='pv-summary'>{summary('PolyVerity (ours)', n_ours, 'BGE-M3 retrieval + mDeBERTa')}"
+    head = (f"<div class='pv-summary'>{summary('PolyVerity (ours)', n_ours, ours_sub)}"
             f"{summary('Keyword baseline (B1b)', n_base, 'BM25 retrieval + TF-IDF classifier')}</div>")
     cards = []
     for r, lab in zip(rows, ours_labels):
@@ -900,20 +1191,17 @@ def _render_stress_html(out: dict[str, Any]) -> str:
 def build_gradio_app(engine: Any) -> Any:
     import gradio as gr
 
-    preset_titles = [p["title"] for p in CURATED_DEMO_CLAIMS]
-    preset_claim_map = {p["title"]: p["claim"] for p in CURATED_DEMO_CLAIMS}
-    preset_seed_map = {p["title"]: p["en_seed"] for p in CURATED_DEMO_CLAIMS}
     corpus = getattr(engine, "corpus_df", None)
     source_map: dict[str, str] = {}
     if corpus is not None and "source" in getattr(corpus, "columns", []):
         source_map = dict(zip(corpus["doc_id"].astype(str), corpus["source"].astype(str)))
 
-    def on_select_preset(title: str) -> tuple[str, str]:
-        return preset_claim_map.get(title, ""), preset_seed_map.get(title, "")
+    ver_tag = str(getattr(engine, "verifier_version", "v1")).upper()
+    reranker_pill = "BGE-M3 + Cross-Encoder Reranker" if getattr(engine, "has_reranker", False) else "BGE-M3 Cross-Lingual RAG"
 
     def run_tab1(claim_text: str, threshold: float, min_ev_score: float) -> tuple[str, str]:
         if not normalize_text(claim_text):
-            return "<div class='pv-wrap'><div class='pv-card'>Type a claim or pick an example first.</div></div>", ""
+            return EMPTY_STATE_HTML, ""
         res = engine.fact_check(claim_text, threshold=threshold, min_evidence_score=min_ev_score)
         return _render_verdict_html(res), _render_evidence_html(
             res["evidences"],
@@ -928,38 +1216,54 @@ def build_gradio_app(engine: Any) -> Any:
             return "<div class='pv-wrap'><div class='pv-card'>Type an English claim first.</div></div>"
         return _render_stress_html(engine.stress_test_4lang(en_claim, threshold=threshold, min_evidence_score=min_ev_score))
 
+    def _make_quick_handler(item: dict[str, str]):
+        def _handler(threshold: float, min_ev_score: float) -> tuple[str, str, str, str]:
+            v_html, e_html = run_tab1(item["claim"], threshold, min_ev_score)
+            return item["claim"], item["en_seed"], v_html, e_html
+        return _handler
+
     # CSS is injected through an HTML block so it works the same on Gradio 5 and 6.
     with gr.Blocks(title="PolyVerity — Cross-Lingual Fact-Checking") as demo:
-        gr.HTML(f"<style>{UI_CSS}</style>")
-        gr.Markdown(
-            "# PolyVerity\n"
-            "Fact-check a claim in **English, Hindi, Arabic or Russian**. Evidence is searched across all four "
-            "languages without translating first, and the model says when it is not sure."
+        gr.HTML(
+            f"<style>{UI_CSS}</style>"
+            f"<div class='pv-wrap pv-hero'>"
+            f"<div class='pv-title'>PolyVerity</div>"
+            f"<div class='pv-tagline'>Translation-free cross-lingual fact verification across "
+            f"<b>English, Hindi, Arabic, and Russian</b> — with cross-encoder evidence reranking and calibrated abstention.</div>"
+            f"<div class='pv-pills'>"
+            f"<span class='pv-pill accent'>4 Scripts · EN · HI · AR · RU</span>"
+            f"<span class='pv-pill'>{html.escape(reranker_pill)}</span>"
+            f"<span class='pv-pill'>Verifier {html.escape(ver_tag)} · Per-Lang Calibrated</span>"
+            f"</div></div>"
         )
         with gr.Tabs():
             with gr.Tab("Fact-check a claim"):
                 with gr.Row():
-                    with gr.Column(scale=3):
-                        claim_box = gr.Textbox(
-                            lines=3,
-                            value=CURATED_DEMO_CLAIMS[0]["claim"],
-                            label="Claim",
-                            placeholder="e.g. Drinking hot water cures COVID-19",
-                        )
-                    with gr.Column(scale=2):
-                        preset_dd = gr.Dropdown(choices=preset_titles, value=preset_titles[0], label="Or try an example")
-                        verify_btn = gr.Button("Check this claim", variant="primary", size="lg")
-                verdict_out = gr.HTML()
+                    claim_box = gr.Textbox(
+                        lines=2,
+                        value=CURATED_DEMO_CLAIMS[0]["claim"],
+                        label="Enter a claim in English, Hindi, Arabic, or Russian",
+                        placeholder="e.g. Drinking hot water cures COVID-19",
+                        scale=5,
+                    )
+                    verify_btn = gr.Button("Check claim", variant="primary", size="lg", scale=1)
+                gr.HTML("<div class='pv-quick-lbl'>1-click demo claims:</div>")
+                quick_btns: list[tuple[Any, dict[str, str]]] = []
+                with gr.Row():
+                    for item in CURATED_DEMO_CLAIMS:
+                        btn = gr.Button(item["pill"], size="sm", variant="secondary")
+                        quick_btns.append((btn, item))
+                verdict_out = gr.HTML(value=EMPTY_STATE_HTML)
                 evidence_out = gr.HTML()
 
             with gr.Tab("Same claim, 4 languages"):
                 gr.Markdown(
-                    "Type one claim in English. It is translated into Hindi, Arabic and Russian, and each version is "
-                    "checked separately. A good fact-checker gives the **same verdict in every language**."
+                    "Type one claim in English. PolyVerity translates it into **Hindi, Arabic, and Russian** and verifies "
+                    "each version independently — testing whether the verdict stays **consistent across all four scripts**."
                 )
                 with gr.Row():
                     en_seed_box = gr.Textbox(lines=2, value=CURATED_DEMO_CLAIMS[0]["en_seed"], label="Claim in English", scale=4)
-                    stress_btn = gr.Button("Run the 4-language test", variant="primary", scale=1)
+                    stress_btn = gr.Button("Run 4-language test", variant="primary", size="lg", scale=1)
                 stress_out = gr.HTML()
 
         with gr.Accordion("Advanced settings", open=False):
@@ -975,14 +1279,20 @@ def build_gradio_app(engine: Any) -> Any:
                     info="If no evidence is at least this similar, the claim is treated as out of scope.",
                 )
         gr.Markdown(
-            "<div style='font-size:12px;opacity:.75;margin-top:8px;'>BGE-M3 cross-lingual retrieval · fine-tuned "
-            "mDeBERTa-v3 verifier with temperature-scaled confidence · NLLB-200 translation · runs locally, no APIs</div>"
+            f"<div style='font-size:12px;opacity:.75;margin-top:8px;'>Hybrid BGE-M3 + BM25 RRF &amp; bge-reranker-v2-m3 · "
+            f"mDeBERTa-v3 ({ver_tag}) with calibrated confidence · NLLB-200 localization · runs locally, zero external APIs</div>"
         )
 
-        preset_dd.change(fn=on_select_preset, inputs=[preset_dd], outputs=[claim_box, en_seed_box])
         verify_btn.click(fn=run_tab1, inputs=[claim_box, thresh_slider, min_ev_slider], outputs=[verdict_out, evidence_out])
         claim_box.submit(fn=run_tab1, inputs=[claim_box, thresh_slider, min_ev_slider], outputs=[verdict_out, evidence_out])
+        for btn, item in quick_btns:
+            btn.click(
+                fn=_make_quick_handler(item),
+                inputs=[thresh_slider, min_ev_slider],
+                outputs=[claim_box, en_seed_box, verdict_out, evidence_out],
+            )
         stress_btn.click(fn=run_tab2, inputs=[en_seed_box, thresh_slider, min_ev_slider], outputs=[stress_out])
+        en_seed_box.submit(fn=run_tab2, inputs=[en_seed_box, thresh_slider, min_ev_slider], outputs=[stress_out])
 
     return demo
 

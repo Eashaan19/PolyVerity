@@ -295,6 +295,8 @@ class TestPolyVeritySmoke(unittest.TestCase):
             "03_train_verifier.py",
             "04_evaluate_and_stress_test.py",
             "05_gradio_demo.py",
+            "06_evidence_ablation.py",
+            "07_upgrade_pipeline_v2.py",
         ):
             py_compile.compile(str(PROJECT_ROOT / fname), doraise=True)
 
@@ -462,6 +464,63 @@ class TestPolyVeritySmoke(unittest.TestCase):
         self.assertEqual(oos["verdict"], config.NO_EVIDENCE_LABEL)
         self.assertTrue(oos["no_relevant_evidence"])
         self.assertEqual(oos["evidences"], [])
+
+    def test_v2_rrf_per_lang_calibration_and_pooling(self) -> None:
+        # 1) Reciprocal Rank Fusion promotes dual-hit consensus candidates
+        fused = config.reciprocal_rank_fusion([10, 20, 30], [20, 40, 10], rrf_k=60, top_k=4)
+        self.assertEqual(set(fused), {10, 20, 30, 40})
+        self.assertIn(fused[0], (10, 20))
+
+        # 2) Per-language temperature scaling improves both NLL and ECE across all 4 languages
+        rng = np.random.default_rng(config.SEED + 7)
+        langs = ["en"] * 80 + ["hi"] * 80 + ["ar"] * 80 + ["ru"] * 80
+        labels = rng.integers(0, 3, size=len(langs))
+        scale_map = {"en": 2.5, "hi": 4.0, "ar": 3.5, "ru": 5.0}
+        logits = np.full((len(langs), 3), -1.5, dtype=np.float64)
+        for i, (lg, y) in enumerate(zip(langs, labels)):
+            sc = scale_map[lg]
+            if i % 4 == 0:
+                logits[i, (y + 1) % 3] = sc
+            else:
+                logits[i, y] = sc + rng.normal(0.0, 0.3)
+
+        probs_raw = config.softmax_np(logits, 1.0)
+        ece_raw, _ = config.compute_ece(probs_raw, labels, n_bins=15)
+        temps = config.fit_per_language_temperatures(logits, labels, langs, min_lang_samples=30)
+        for lg in config.LANGS:
+            self.assertIn(lg, temps)
+            self.assertGreater(temps[lg], 1.0)
+        probs_cal = config.apply_per_language_temperature(logits, langs, temps)
+        ece_cal, _ = config.compute_ece(probs_cal, labels, n_bins=15)
+        self.assertLess(ece_cal, ece_raw)
+
+        # 3) Weighted passage pooling prioritizes high-reranker passage and ignores NaN slots
+        p_probs = np.array(
+            [
+                [[0.90, 0.05, 0.05], [0.10, 0.80, 0.10], [np.nan, np.nan, np.nan]],
+                [[0.10, 0.80, 0.10], [0.85, 0.10, 0.05], [0.20, 0.20, 0.60]],
+            ],
+            dtype=np.float64,
+        )
+        p_scores = np.array([[0.95, 0.20, np.nan], [0.15, 0.92, 0.10]], dtype=np.float64)
+        pooled = config.weighted_passage_pooling(p_probs, p_scores, alpha=4.0)
+        self.assertEqual(pooled.shape, (2, 3))
+        self.assertTrue(np.allclose(pooled.sum(axis=1), 1.0, atol=1e-6))
+        self.assertEqual(int(pooled[0].argmax()), 0)
+        self.assertEqual(int(pooled[1].argmax()), 0)
+
+        # 4) Updated Stub presets 3 (Arabic Oceans 71%) and 5 (Sirius) return Supports with cross-lingual evidence
+        demo_mod = _load_module("05_gradio_demo.py")
+        stub = demo_mod.StubPolyVerityEngine()
+        ar_oceans = stub.fact_check(demo_mod.CURATED_DEMO_CLAIMS[2]["claim"])
+        self.assertEqual(ar_oceans["detected_lang"], "ar")
+        self.assertEqual(ar_oceans["verdict"], "Supports")
+        self.assertFalse(ar_oceans["no_relevant_evidence"])
+
+        sirius = stub.fact_check(demo_mod.CURATED_DEMO_CLAIMS[4]["claim"])
+        self.assertEqual(sirius["detected_lang"], "en")
+        self.assertEqual(sirius["verdict"], "Supports")
+        self.assertFalse(sirius["no_relevant_evidence"])
 
 
 if __name__ == "__main__":

@@ -35,12 +35,22 @@ All scripts enforce a strict 8-column Parquet contract (`id, group_id, lang, cla
 - **`Ours`:** Accuracy **`0.5621`**, Macro-F1 **`0.5581`** vs. `B1a` (`0.4568` Acc / `0.4452` F1) and `B1b` (`0.3980` Acc / `0.3951` F1) — a **`+11.29` Macro-F1 point gain** over `B1a` and **`+16.30` points** over `B1b`.
 - **Zero-Shot Russian (`ru`) X-FACT (`n = 442`, 0 Russian X-FACT training rows):** Accuracy improves from `0.3303` (`B1a`/`B1b`) to **`0.4027`** (`Ours`).
 
-### 3. Key Diagnostic & Calibration Takeaways
+### 3. Key Diagnostic, Evidence-Mode Ablation & Error Analysis Takeaways
 
 - **4×4 Cross-Lingual Retrieval (`results/retrieval_4x4_metrics.csv`):** Across the 12 off-diagonal cross-script pairs (`query_lang != doc_lang`), `BM25` Recall@5 collapses to **1.23%** mean (`0.4%–3.7%`), while translation-free `BAAI/bge-m3` achieves **62.93%** mean Recall@5 (`54.7%–71.0%`, **51× over BM25**) and **93.7%–96.5%** Recall@5 on X-FACT self-evidence retrieval (`results/xfact_retrieval_metrics.csv`).
+- **Evidence-Mode Ablation (`06_evidence_ablation.py`, `results/ablation_evidence_modes.csv`):** Switching inference from concatenated `joined3` (`0.5625` Acc / `0.5584` Macro-F1) to single-premise **`top1`** lifts full-test Macro-F1 to **`0.5804`** (`+2.20` pts) and boosts real-world X-FACT Macro-F1 by **`+5.75` pts** (`0.3495` $\to$ **`0.4071`**) while improving X-FACT ECE (`0.1015` $\to$ **`0.0818`**). Selecting the highest-confidence passage (`best3`) reaches **`0.5950`** Macro-F1 (`48.16%` 4-language consistency) at the cost of higher un-recalibrated ECE (`0.1643`).
+- **Qualitative Error Audit (`results/failures.csv`, 100 manually tagged cases):** Among the 70 actual misclassifications (30 rows were correct verdicts inside inconsistent 4-language groups), **`43/70 (61.4%)`** are **`retrieval_miss`**, `9/70 (12.9%)` are `negation_or_nuance`, `8/70 (11.4%)` are `missing_info_as_contradiction` (`6/20 = 30%` of high-confidence errors), `5/70 (7.1%)` are `label_ambiguity`, and only **`5/70 (7.1%)`** are **`cross_script_drift`**. Per-class evaluation (`results/per_class_metrics.csv`) also isolates severe X-FACT `Supports` class scarcity (`0` Hindi test rows, `9` Arabic, `0` Russian training rows $\to$ `Supports` F1 `0.135` vs. Hindi `Refutes` F1 `0.701` and Arabic `NEI` F1 `0.728`).
 - **Calibration (`results/ece_summary.csv`, $T = 1.9986$):** LBFGS temperature scaling cuts 15-bin test ECE by **61.1%** (`0.2626` $\to$ **`0.1023`** overall; `0.2429` $\to$ **`0.0993`** on X-FACT).
 - **Selective Abstention (`results/abstention_evaluation.csv`, $\tau = 0.77$):** Routing low-confidence claims to `"Unverified / Low Confidence"` lifts selective accuracy from **`56.21%` $\to$ `75.74%`** (Macro-F1 **`0.7303`** at `27.03%` coverage).
-- **4-Language Consistency (`results/consistency_summary.csv`, `n = 500` aligned groups):** Simultaneous `en`/`hi`/`ar`/`ru` agreement rises **5.2×** over lexical `B1b` (`7.8%` $\to$ **`40.4%`** for `Ours`, pairwise agreement `38.0%` $\to$ **`63.7%`**; `B2b` reaches `53.2%` by collapsing all 4 inputs into English via NLLB at the cost of translation drift and 5.9× higher latency).
+- **4-Language Consistency (`results/consistency_summary.csv`, `n = 500` aligned groups):** Simultaneous `en`/`hi`/`ar`/`ru` agreement rises **5.2×** over lexical `B1b` (`7.8%` $\to$ **`40.4%`** for `Ours` `joined3`, **`41.3%`** `top1`, **`48.2%`** `best3`).
+
+### 4. PolyVerity V2 Accuracy Upgrade (`07_upgrade_pipeline_v2.py`)
+
+Directly targeting the bottlenecks diagnosed in `results/failures.csv` and `results/per_class_metrics.csv`, **`07_upgrade_pipeline_v2.py`** implements a non-destructive V2 upgrade (all V1 checkpoints and metrics remain preserved for side-by-side iterative progression):
+
+1. **Hybrid RRF + Multilingual Cross-Encoder Reranking:** Fuses `BGE-M3` dense top-20 and vectorized `FastBM25Scorer` top-20 via Reciprocal Rank Fusion (`k = 60`), then reranks the top-15 candidates with **`BAAI/bge-reranker-v2-m3`** to directly attack the `61.4%` `retrieval_miss` bottleneck.
+2. **NLI-Pretrained Backbone (`MoritzLaurer/mDeBERTa-v3-base-mnli-xnli`):** Permutes the MNLI/XNLI classification head `[entailment, neutral, contradiction]` $\to$ `[Supports, Refutes, Not Enough Info]` (`permute_mnli_head_to_polyverity`), then runs a **2-stage curriculum** (Stage 1: `15k/lang` XNLI + `20%` retrieval hard-negative `NEI` pairs + optional FEVER; Stage 2: cleaned `top1` X-FACT with `3×` `Supports` upsampling + replay, inverse-frequency class weights, and `0.05` label smoothing) $\to$ `models/mdeberta_v2_best/`.
+3. **Per-Language Calibration & Reranker-Weighted Pooling:** Fits per-language LBFGS temperatures (`en`/`hi`/`ar`/`ru` in `models/temperature_v2.json`), compares `top1`, `weighted_top3`, and recalibrated `best3_recal`, and auto-selects the highest validation Macro-F1 mode with ECE $\le 0.11$. `05_gradio_demo.py` automatically detects and loads V2 + cross-encoder reranker when present, falling back seamlessly to V1 otherwise.
 
 ---
 
@@ -51,14 +61,18 @@ PolyVerity/
 ├── .gitignore                        # Excludes data/, index/, models/, translations/, binary weights
 ├── requirements.txt                  # Colab-safe dependencies (no FlagEmbedding; preserves Colab CUDA torch)
 ├── README.md
-├── config.py                         # Drive auto-dirs, schema validator, mixed-script detect_lang(), ECE/T-scaling, NLLB helper
+├── config.py                         # Drive auto-dirs, schema validator, FastBM25Scorer, RRF, CrossEncoderReranker, per-lang T-scaling
 ├── 01_setup_and_data.py              # CPU-safe X-FACT (Parquet rev + GitHub TSV fallback) & XNLI loader + corpus.parquet
 ├── 02_retrieval_and_baselines.py     # GPU BGE-M3 + FAISS IndexFlatIP, BM25, char TF-IDF, 4x4 heatmap, B1a & B1b
-├── 03_train_verifier.py              # GPU balanced mDeBERTa-v3 (L4 bf16 / T4 NaN guard), LBFGS T-scaling, threshold
+├── 03_train_verifier.py              # GPU balanced mDeBERTa-v3 V1 (L4 bf16 / T4 NaN guard), LBFGS T-scaling, threshold
 ├── 04_evaluate_and_stress_test.py    # GPU 5-system evaluation, CMs, 15-bin ECE, 4-lang consistency, failures.csv
-├── 05_gradio_demo.py                 # Two-tab Gradio app (--stub local mode, --build-cache & live Colab share=True)
+├── 05_gradio_demo.py                 # Two-tab Gradio app (auto V2+Reranker/V1, curated KB sync, 1-click pills, --stub mode)
+├── 06_evidence_ablation.py           # V1 evidence-mode ablation (joined3 vs top1 vs best3) & per-class metrics
+├── 07_upgrade_pipeline_v2.py         # Non-destructive V2 upgrade (Hybrid RRF + bge-reranker-v2-m3 + MNLI-XNLI V2 + per-lang T)
+├── kb/
+│   └── curated_factual_passages.json # 160 real factual passages (40 topics x en/hi/ar/ru) incrementally synced to FAISS
 ├── PolyVerity_Master.ipynb           # Thin rubric-ready end-to-end Colab notebook
-├── docs/                             # Project briefs & evaluation rubric
+├── docs/                             # Project briefs, teammate handoff & evaluation rubric
 ├── results/                          # Saved metric CSVs, 300-DPI PNG charts, demo_cache.json
 └── tests/
     └── test_smoke.py                 # Fast local CPU unit & --stub smoke tests
@@ -78,14 +92,23 @@ PolyVerity/
      python 02_retrieval_and_baselines.py
      python 03_train_verifier.py
      python 04_evaluate_and_stress_test.py
+     python 06_evidence_ablation.py
      ```
    - Every stage uses `exists_or_build()` and Drive step checkpoints (`save_steps=500`) so disconnects never lose completed work.
-3. **Build Real Demo Cache & Launch Gradio (`05_gradio_demo.py`):**
+3. **Run PolyVerity V2 Accuracy Upgrade (`07_upgrade_pipeline_v2.py`):**
+   ```bash
+   # Full V2 upgrade: Hybrid RRF + bge-reranker-v2-m3 + 2-stage Verifier V2 + per-lang calibration
+   python 07_upgrade_pipeline_v2.py
+   # Optional quick reranker-only evaluation (~5 min on L4, skips V2 training):
+   python 07_upgrade_pipeline_v2.py --skip-train
+   ```
+   - Exports `results/v2_reranker_metrics.csv`, `results/v2_improvement_progression.csv`, `results/v2_progression_chart.png`, `results/v2_per_class_metrics.csv`, and `results/v2_ece_per_lang.csv`.
+4. **Build Real Demo Cache & Launch Gradio (`05_gradio_demo.py`):**
    ```bash
    python 05_gradio_demo.py --build-cache
    python 05_gradio_demo.py --share
    ```
-   - On L4 (>=20 GB VRAM), `05_gradio_demo.py` eagerly loads `BGE-M3`, `mDeBERTa-v3`, and `NLLB-200` at startup; on smaller GPUs (T4), `NLLB-200` loads lazily on demand.
+   - Automatically detects `models/mdeberta_v2_best/` + `BAAI/bge-reranker-v2-m3` if Step 07 has been run (or falls back cleanly to V1). On L4 (>=20 GB VRAM), `BGE-M3`, reranker, verifier, and `NLLB-200` load eagerly; on T4, `NLLB-200` and the reranker load lazily on demand.
 
 ---
 
