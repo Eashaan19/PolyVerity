@@ -80,6 +80,10 @@ CURATED_DEMO_CLAIMS: list[dict[str, str]] = [
     },
 ]
 
+# Source-trust weighting: curated KB passages (written from authoritative sources such as WHO, NASA, WMO)
+# get a small ranking bonus over scraped web snippets when choosing the passage the verdict is based on.
+KB_TRUST_BONUS = 0.05
+
 VERDICT_COLORS = {
     "Supports": "#1E8449",
     "Refutes": "#C0392B",
@@ -568,6 +572,15 @@ class LivePolyVerityEngine:
             if len(evidences) >= 3:
                 break
 
+        # Put the most trusted relevant passage first: it is the one the verifier judges (top-1).
+        if evidences:
+            def _trust_rank(i: int) -> float:
+                bonus = KB_TRUST_BONUS if str(evidences[i]["doc_id"]).startswith("kb_") else 0.0
+                return -(float(evidences[i]["score"]) + bonus)
+            order = sorted(range(len(evidences)), key=_trust_rank)
+            evidences = [evidences[i] for i in order]
+            top_texts = [top_texts[i] for i in order]
+
         if not evidences:
             en_expl = (
                 f"Detected language: {LANG_NAMES.get(lang, lang)} ({lang}). "
@@ -866,17 +879,18 @@ def _render_stress_html(out: dict[str, Any]) -> str:
             f"{summary('Keyword baseline (B1b)', n_base, 'BM25 retrieval + TF-IDF classifier')}</div>")
     cards = []
     for r, lab in zip(rows, ours_labels):
-        color = VERDICT_COLORS.get(lab, "#34495E")
+        shown = r["ours_verdict"]  # what the user sees: UNVERIFIED when below the threshold
+        color = VERDICT_COLORS.get(shown, "#34495E")
         d = "rtl" if r["lang"] == "ar" else "ltr"
-        conf = "" if r["ours_verdict"] == NO_EVIDENCE_LABEL else f" · {float(r['ours_confidence']):.0%}"
-        abst = " (below threshold)" if r["ours_verdict"] == ABSTAIN_LABEL else ""
+        conf = "" if shown == NO_EVIDENCE_LABEL else f" · {float(r['ours_confidence']):.0%}"
+        abst = f"leans {lab}" if shown == ABSTAIN_LABEL else ""
         ev_lang = r.get("top_evidence_lang", "none")
         ev_txt = ("no evidence" if ev_lang == "none" else
                   f"evidence: {html.escape(LANG_NAMES.get(ev_lang, ev_lang))}, relevance {float(r['top_evidence_score']):.2f}")
         cards.append(
             f"<div class='pv-card'><div class='pv-lang'>{html.escape(r['language_name'])}</div>"
             f"<div dir='{d}' class='pv-ev-text'>{html.escape(r['translated_claim'])}</div>"
-            f"<span class='pv-small-badge' style='background:{color};'>{VERDICT_ICON.get(lab, '')} {html.escape(_short(lab))}{conf}</span>"
+            f"<span class='pv-small-badge' style='background:{color};'>{VERDICT_ICON.get(shown, '')} {html.escape(_short(shown))}{conf}</span>"
             f"<div class='pv-meta'>{abst.strip()}{' · ' if abst else ''}{ev_txt}</div>"
             f"<div class='pv-meta'>Baseline says: <b>{html.escape(r['b1b_verdict'])}</b></div></div>"
         )
