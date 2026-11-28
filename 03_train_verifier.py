@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 from pathlib import Path
@@ -156,11 +157,13 @@ class WeightedVerifierTrainer(Trainer):
         return_outputs: bool = False,
         **kwargs: Any,
     ) -> Any:
-        labels = inputs.pop("labels")
-        outputs = model(**inputs)
-        logits = outputs.get("logits")
-        loss_fct = nn.CrossEntropyLoss(weight=self.class_weights.to(logits.device))
-        loss = loss_fct(logits.view(-1, 3), labels.view(-1))
+        labels = inputs["labels"]
+        model_inputs = {k: v for k, v in inputs.items() if k != "labels"}
+        outputs = model(**model_inputs)
+        logits = outputs.get("logits") if isinstance(outputs, dict) else outputs.logits
+        weights = self.class_weights.to(device=logits.device, dtype=torch.float32)
+        loss_fct = nn.CrossEntropyLoss(weight=weights)
+        loss = loss_fct(logits.float().view(-1, 3), labels.long().view(-1))
         return (loss, outputs) if return_outputs else loss
 
 
@@ -201,7 +204,14 @@ def _run_trainer_once(
     lr: float = 2e-5,
 ) -> tuple[Any, Any, list[dict[str, Any]], np.ndarray]:
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=3)
+    try:
+        model = AutoModelForSequenceClassification.from_pretrained(
+            model_name, num_labels=3, dtype=torch.float32
+        )
+    except TypeError:
+        model = AutoModelForSequenceClassification.from_pretrained(
+            model_name, num_labels=3, torch_dtype=torch.float32
+        )
 
     train_ds = VerifierTorchDataset(train_df, tokenizer)
     val_ds = VerifierTorchDataset(val_df, tokenizer)
@@ -217,18 +227,23 @@ def _run_trainer_once(
         bs, grad_acc = 16, 2
         use_bf16, use_fp16 = False, True
 
+    steps_per_epoch = max(1, math.ceil(len(train_ds) / (bs * grad_acc)))
+    total_steps = max(1, steps_per_epoch * epochs)
+    warmup_steps = max(1, int(0.10 * total_steps))
+    eval_save_steps = min(500, steps_per_epoch)
+
     args_kwargs: dict[str, Any] = {
         "output_dir": str(checkpoints_dir),
         "learning_rate": lr,
         "num_train_epochs": epochs,
-        "warmup_ratio": 0.10,
+        "warmup_steps": warmup_steps,
         "per_device_train_batch_size": bs,
         "per_device_eval_batch_size": 32,
         "gradient_accumulation_steps": grad_acc,
         "weight_decay": 0.01,
         "logging_steps": 100,
-        "save_steps": 500,
-        "eval_steps": 500,
+        "save_steps": eval_save_steps,
+        "eval_steps": eval_save_steps,
         "save_total_limit": 2,
         "load_best_model_at_end": True,
         "metric_for_best_model": "macro_f1",
@@ -246,13 +261,19 @@ def _run_trainer_once(
         training_args = TrainingArguments(evaluation_strategy="steps", save_strategy="steps", **args_kwargs)
 
     nan_cb = NaNGuardCallback()
+    trainer_params = inspect.signature(Trainer.__init__).parameters
+    tok_kwarg = (
+        {"processing_class": tokenizer}
+        if "processing_class" in trainer_params
+        else {"tokenizer": tokenizer}
+    )
     trainer = WeightedVerifierTrainer(
         class_weights=class_weights,
         model=model,
         args=training_args,
         train_dataset=train_ds,
         eval_dataset=val_ds,
-        processing_class=tokenizer if "processing_class" in Trainer.__init__.__code__.co_varnames else None,
+        **tok_kwarg,
         data_collator=DataCollatorWithPadding(tokenizer),
         compute_metrics=compute_metrics,
         callbacks=[nan_cb],

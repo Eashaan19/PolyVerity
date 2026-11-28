@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import py_compile
 import sys
 import tempfile
 import types
@@ -278,6 +279,24 @@ class TestPolyVeritySmoke(unittest.TestCase):
         config.validate_unified_df(xf_va3, name="xf_va3")
         config.validate_unified_df(xf_te3, name="xf_te3")
         config.assert_no_split_leakage(xf_tr3, xf_va3, xf_te3)
+
+    def test_verifier_trainer_no_label_mutation_and_v5_args(self) -> None:
+        src = (PROJECT_ROOT / "03_train_verifier.py").read_text(encoding="utf-8")
+        self.assertNotIn("inputs.pop(", src)
+        self.assertNotIn("warmup_ratio", src)
+        self.assertIn("warmup_steps", src)
+        self.assertIn("torch.float32", src)
+        self.assertIn("AutoModelForSequenceClassification.from_pretrained", src)
+
+        for fname in (
+            "config.py",
+            "01_setup_and_data.py",
+            "02_retrieval_and_baselines.py",
+            "03_train_verifier.py",
+            "04_evaluate_and_stress_test.py",
+            "05_gradio_demo.py",
+        ):
+            py_compile.compile(str(PROJECT_ROOT / fname), doraise=True)
 
 
 if __name__ == "__main__":
