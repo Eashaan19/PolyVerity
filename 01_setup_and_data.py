@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib
 import io
 import json
 import re
@@ -14,6 +15,11 @@ from typing import Any
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+
+import config as _pv_config
+
+if not hasattr(_pv_config, "load_curated_kb"):
+    importlib.reload(_pv_config)
 
 from config import (
     LABEL_ID2STR,
@@ -26,6 +32,7 @@ from config import (
     assert_no_split_leakage,
     ensure_dirs,
     exists_or_build,
+    load_curated_kb,
     map_xfact_label,
     mount_drive_if_colab,
     normalize_text,
@@ -506,6 +513,10 @@ def build_corpus_and_gold_maps(
                     "gold_doc_ids": json.dumps(doc_ids),
                 }
             )
+
+    # 3) Curated multilingual factual knowledge base passages
+    for entry in load_curated_kb():
+        _register_doc(entry["lang"], entry["text"], "curated_kb")
 
     corpus_df = pd.DataFrame(corpus_rows, columns=["doc_id", "lang", "text", "source"])
     xnli_gold_df = pd.DataFrame(xnli_gold_rows, columns=["id", "group_id", "lang", "split", "gold_doc_id"])

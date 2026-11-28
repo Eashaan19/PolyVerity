@@ -1,0 +1,962 @@
+[
+  {
+    "kb_id": "kb_great_wall_moon_en",
+    "topic": "great_wall_moon",
+    "lang": "en",
+    "text": "NASA confirms the Great Wall of China is not visible from the Moon with the naked eye because its width of roughly five to ten meters falls far below human visual angular resolution from 384,000 kilometers away."
+  },
+  {
+    "kb_id": "kb_great_wall_moon_hi",
+    "topic": "great_wall_moon",
+    "lang": "hi",
+    "text": "चीन के पहले अंतरिक्ष यात्री यांग लिवेई ने 2003 में शेनझोउ-5 मिशन से लौटने के बाद पुष्टि की थी कि पृथ्वी की निचली कक्षा से भी नंगी आंखों से चीन की महान दीवार दिखाई नहीं देती।"
+  },
+  {
+    "kb_id": "kb_great_wall_moon_ar",
+    "topic": "great_wall_moon",
+    "lang": "ar",
+    "text": "تشبه رؤية سور الصين العظيم من سطح القمر محاولة تمييز خيط شعر رفيع من مسافة تزيد عن كيلومترين، وهو أمر مستحيل بصرياً دون عدسات تكبير عالية القدرة."
+  },
+  {
+    "kb_id": "kb_great_wall_moon_ru",
+    "topic": "great_wall_moon",
+    "lang": "ru",
+    "text": "Миф о том, что Великая Китайская стена видна с Луны невооружённым глазом, возник ещё в XVIII веке и опровергнут космонавтами, поскольку её цвет сливается с окружающим ландшафтом."
+  },
+  {
+    "kb_id": "kb_covid_hot_water_en",
+    "topic": "covid_hot_water",
+    "lang": "en",
+    "text": "The World Health Organization states that drinking hot water, tea, or warm lemon beverages does not cure COVID-19 or eliminate viral infections inside the human body."
+  },
+  {
+    "kb_id": "kb_covid_hot_water_hi",
+    "topic": "covid_hot_water",
+    "lang": "hi",
+    "text": "चिकित्सा विशेषज्ञों के अनुसार गर्म पानी पीने से गले को केवल अस्थायी आराम मिलता है, लेकिन यह शरीर के भीतर मौजूद कोरोना वायरस या किसी भी वायरल संक्रमण को नष्ट नहीं करता।"
+  },
+  {
+    "kb_id": "kb_covid_hot_water_ar",
+    "topic": "covid_hot_water",
+    "lang": "ar",
+    "text": "تؤكد الهيئات الصحية الدولية أن بقاء درجة حرارة الجسم الداخلية ثابتة عند نحو سبع وثلاثين درجة مئوية يمنع المشروبات الساخنة من قتل فيروس كورونا داخل الخلايا."
+  },
+  {
+    "kb_id": "kb_covid_hot_water_ru",
+    "topic": "covid_hot_water",
+    "lang": "ru",
+    "text": "Клинические исследования не подтверждают эффективность горячей воды для лечения COVID-19; единственными доказанными мерами защиты остаются вакцинация и противовирусная терапия по назначению врача."
+  },
+  {
+    "kb_id": "kb_covid_vaccine_microchips_en",
+    "topic": "covid_vaccine_microchips",
+    "lang": "en",
+    "text": "Official ingredient disclosures from the WHO and CDC confirm that COVID-19 vaccines contain mRNA, lipids, salts, and sugars, with no microchips, GPS trackers, or electronic components."
+  },
+  {
+    "kb_id": "kb_covid_vaccine_microchips_hi",
+    "topic": "covid_vaccine_microchips",
+    "lang": "hi",
+    "text": "टीकों में इस्तेमाल होने वाली सुई का आंतरिक व्यास एक मिलीमीटर से भी कम होता है, जिससे किसी भी सक्रिय इलेक्ट्रॉनिक ट्रैकिंग चिप का इंजेक्शन से गुजरना भौतिक रूप से असंभव है।"
+  },
+  {
+    "kb_id": "kb_covid_vaccine_microchips_ar",
+    "topic": "covid_vaccine_microchips",
+    "lang": "ar",
+    "text": "أثبتت الفحوصات المخبرية المستقلة خلو لقاحات كوفيد-19 تماماً من أي معادن ممغنطة أو رقائق دقيقة قادرة على بث إشارات لتحديد المواقع."
+  },
+  {
+    "kb_id": "kb_covid_vaccine_microchips_ru",
+    "topic": "covid_vaccine_microchips",
+    "lang": "ru",
+    "text": "Медицинские регуляторы опровергли слухи о чипировании через вакцины от COVID-19: ни одна зарегистрированная вакцина не содержит электроники и не способна отслеживать местоположение человека."
+  },
+  {
+    "kb_id": "kb_wmo_warmest_decade_en",
+    "topic": "wmo_warmest_decade",
+    "lang": "en",
+    "text": "The World Meteorological Organization confirmed that the past decade was the warmest ten-year period in the instrumental global temperature record since 1850."
+  },
+  {
+    "kb_id": "kb_wmo_warmest_decade_hi",
+    "topic": "wmo_warmest_decade",
+    "lang": "hi",
+    "text": "वैश्विक जलवायु आंकड़ों से स्पष्ट है कि लगातार नौ वर्षों में औसत तापमान पूर्व-औद्योगिक स्तर से एक डिग्री सेल्सियस से अधिक ऊपर रहा, जो ग्रीनहाउस गैसों की वृद्धि को दर्शाता है।"
+  },
+  {
+    "kb_id": "kb_wmo_warmest_decade_ar",
+    "topic": "wmo_warmest_decade",
+    "lang": "ar",
+    "text": "سجلت تقارير المناخ الصادرة عن الأمم المتحدة ارتفاعاً متواصلاً في حرارة المحيطات وذوبان الأنهار الجليدية خلال العقد الأخير بمعدلات غير مسبوقة."
+  },
+  {
+    "kb_id": "kb_wmo_warmest_decade_ru",
+    "topic": "wmo_warmest_decade",
+    "lang": "ru",
+    "text": "Международные метеорологические службы связывают рекордное потепление последнего десятилетия с антропогенными выбросами углекислого газа и метана в атмосферу."
+  },
+  {
+    "kb_id": "kb_antibiotics_viruses_en",
+    "topic": "antibiotics_viruses",
+    "lang": "en",
+    "text": "Antibiotics are designed solely to kill or inhibit bacteria and do not cure viral infections such as influenza, the common cold, or COVID-19."
+  },
+  {
+    "kb_id": "kb_antibiotics_viruses_hi",
+    "topic": "antibiotics_viruses",
+    "lang": "hi",
+    "text": "विषाणुओं में जीवाणुओं जैसी कोशिका भित्ति नहीं होती, इसलिए एंटीबायोटिक दवाएं वायरस के प्रजनन को रोकने में पूरी तरह निष्प्रभावी रहती हैं।"
+  },
+  {
+    "kb_id": "kb_antibiotics_viruses_ar",
+    "topic": "antibiotics_viruses",
+    "lang": "ar",
+    "text": "تحذر منظمة الصحة العالمية من تناول المضادات الحيوية لعلاج نزلات البرد الفيروسية لأنها لا تفيد المريض وتسرّع ظهور سلالات بكتيرية مقاومة للأدوية."
+  },
+  {
+    "kb_id": "kb_antibiotics_viruses_ru",
+    "topic": "antibiotics_viruses",
+    "lang": "ru",
+    "text": "При вирусных респираторных заболеваниях антибиотики назначаются врачом только при лабораторно подтверждённом присоединении вторичной бактериальной инфекции."
+  },
+  {
+    "kb_id": "kb_5g_covid_myth_en",
+    "topic": "5g_covid_myth",
+    "lang": "en",
+    "text": "The World Health Organization states that viruses cannot travel on radio waves or mobile networks, and 5G wireless signals cannot cause or spread COVID-19."
+  },
+  {
+    "kb_id": "kb_5g_covid_myth_hi",
+    "topic": "5g_covid_myth",
+    "lang": "hi",
+    "text": "कोरोना वायरस का संक्रमण कई ऐसे देशों और शहरों में भी तेजी से फैला जहां कोई 5जी मोबाइल टावर या नेटवर्क बुनियादी ढांचा मौजूद ही नहीं था।"
+  },
+  {
+    "kb_id": "kb_5g_covid_myth_ar",
+    "topic": "5g_covid_myth",
+    "lang": "ar",
+    "text": "تُعد موجات شبكات الجيل الخامس إشعاعات كهرومغناطيسية غير مؤينة منخفضة الطاقة ولا تستطيع اختراق الخلايا لإحداث طفرات أو نقل أمراض فيروسية."
+  },
+  {
+    "kb_id": "kb_5g_covid_myth_ru",
+    "topic": "5g_covid_myth",
+    "lang": "ru",
+    "text": "Международная комиссия по защите от неионизирующих излучений подтвердила, что базовые станции связи пятого поколения работают в безопасных пределах и не связаны с респираторными инфекциями."
+  },
+  {
+    "kb_id": "kb_vaccines_autism_debunked_en",
+    "topic": "vaccines_autism_debunked",
+    "lang": "en",
+    "text": "Large-scale cohort studies covering millions of children show no link between childhood vaccines such as MMR and autism spectrum disorder."
+  },
+  {
+    "kb_id": "kb_vaccines_autism_debunked_hi",
+    "topic": "vaccines_autism_debunked",
+    "lang": "hi",
+    "text": "ऑटिज़्म और टीकों के बीच संबंध का दावा करने वाला 1998 का विवादित शोधपत्र डेटा में हेरफेर और नैतिक उल्लंघन के कारण चिकित्सा पत्रिका द्वारा पूरी तरह वापस ले लिया गया था।"
+  },
+  {
+    "kb_id": "kb_vaccines_autism_debunked_ar",
+    "topic": "vaccines_autism_debunked",
+    "lang": "ar",
+    "text": "أظهر تتبع طبي في الدنمارك شمل أكثر من ستمائة ألف طفل أن معدلات التوحد متساوية تماماً بين الأطفال الحاصلين على اللقاح الثلاثي وغير الحاصلين عليه."
+  },
+  {
+    "kb_id": "kb_vaccines_autism_debunked_ru",
+    "topic": "vaccines_autism_debunked",
+    "lang": "ru",
+    "text": "Ведущие педиатрические ассоциации мира однозначно подтверждают безопасность плановых детских прививок и отсутствие какой-либо связи между вакцинацией и развитием аутизма."
+  },
+  {
+    "kb_id": "kb_covid_mrna_dna_en",
+    "topic": "covid_mrna_dna",
+    "lang": "en",
+    "text": "Messenger RNA from mRNA vaccines remains in the cell cytoplasm, never enters the cell nucleus where human DNA is stored, and cannot alter genetic material."
+  },
+  {
+    "kb_id": "kb_covid_mrna_dna_hi",
+    "topic": "covid_mrna_dna",
+    "lang": "hi",
+    "text": "कोशिकाओं को स्पाइक प्रोटीन बनाने का निर्देश देने के कुछ ही दिनों के भीतर प्राकृतिक एंजाइम टीकाकरण वाले एमआरएनए को पूरी तरह विघटित कर देते हैं।"
+  },
+  {
+    "kb_id": "kb_covid_mrna_dna_ar",
+    "topic": "covid_mrna_dna",
+    "lang": "ar",
+    "text": "تفتقر لقاحات الحمض النووي الريبوزي المرسال إلى إنزيمات النسخ العكسي والدمج اللازمة لتحويل الشيفرة الوراثية أو إدخالها في كروموسومات الإنسان."
+  },
+  {
+    "kb_id": "kb_covid_mrna_dna_ru",
+    "topic": "covid_mrna_dna",
+    "lang": "ru",
+    "text": "Молекулярные биологи отмечают, что мРНК-вакцины лишь временно передают рибосомам инструкцию для синтеза антигена и никак не взаимодействуют с геномом человека."
+  },
+  {
+    "kb_id": "kb_covid_garlic_bleach_en",
+    "topic": "covid_garlic_bleach",
+    "lang": "en",
+    "text": "Health authorities warn that eating garlic or drinking bleach, chlorine dioxide, or methanol does not cure COVID-19, and ingesting disinfectants causes severe poisoning."
+  },
+  {
+    "kb_id": "kb_covid_garlic_bleach_hi",
+    "topic": "covid_garlic_bleach",
+    "lang": "hi",
+    "text": "लहसुन में कुछ सामान्य रोगाणुरोधी गुण हो सकते हैं, लेकिन किसी भी नैदानिक परीक्षण में यह साबित नहीं हुआ कि लहसुन खाने से कोरोना वायरस का संक्रमण ठीक होता है।"
+  },
+  {
+    "kb_id": "kb_covid_garlic_bleach_ar",
+    "topic": "covid_garlic_bleach",
+    "lang": "ar",
+    "text": "تؤدي محاولة شرب المعقمات الكيميائية أو المبيضات إلى حروق خطيرة في المريء والمعدة وتسمم قاتل دون أن توفر أي وقاية من الفيروسات."
+  },
+  {
+    "kb_id": "kb_covid_garlic_bleach_ru",
+    "topic": "covid_garlic_bleach",
+    "lang": "ru",
+    "text": "Токсикологические центры зафиксировали тяжелые отравления и летальные исходы среди людей, пытавшихся лечить коронавирусную инфекцию хлорсодержащими растворами и техническим спиртом."
+  },
+  {
+    "kb_id": "kb_hiv_mosquitoes_en",
+    "topic": "hiv_mosquitoes",
+    "lang": "en",
+    "text": "Mosquitoes cannot transmit HIV because the virus cannot replicate inside mosquito cells and is broken down by digestive enzymes in the insect's gut."
+  },
+  {
+    "kb_id": "kb_hiv_mosquitoes_hi",
+    "topic": "hiv_mosquitoes",
+    "lang": "hi",
+    "text": "जब मच्छर किसी व्यक्ति को काटता है तो वह पहले पिया हुआ रक्त वापस शरीर में नहीं उगलता, बल्कि केवल अपनी लार छोड़ता है जिसमें एचआईवी मौजूद नहीं होता।"
+  },
+  {
+    "kb_id": "kb_hiv_mosquitoes_ar",
+    "topic": "hiv_mosquitoes",
+    "lang": "ar",
+    "text": "تظهر الدراسات الوبائية في المناطق الموبوءة بالبعوض عدم وجود أي انتقال لفيروس نقص المناعة البشرية عبر لدغات الحشرات، إذ يموت الفيروس سريعاً داخل معدة البعوضة."
+  },
+  {
+    "kb_id": "kb_hiv_mosquitoes_ru",
+    "topic": "hiv_mosquitoes",
+    "lang": "ru",
+    "text": "Насекомые не переносят ВИЧ-инфекцию: в организме комара отсутствуют человеческие Т-лимфоциты, необходимые для выживания и размножения этого вируса."
+  },
+  {
+    "kb_id": "kb_brain_ten_percent_myth_en",
+    "topic": "brain_ten_percent_myth",
+    "lang": "en",
+    "text": "Functional MRI and PET brain scans prove that humans use virtually all parts of the brain over the course of a day, refuting the myth that only ten percent is active."
+  },
+  {
+    "kb_id": "kb_brain_ten_percent_myth_hi",
+    "topic": "brain_ten_percent_myth",
+    "lang": "hi",
+    "text": "मानव मस्तिष्क शरीर के कुल वजन का लगभग दो प्रतिशत होते हुए भी शरीर की बीस प्रतिशत ऊर्जा खपत करता है, जो नब्बे प्रतिशत निष्क्रिय होने की बात को गलत सिद्ध करता है।"
+  },
+  {
+    "kb_id": "kb_brain_ten_percent_myth_ar",
+    "topic": "brain_ten_percent_myth",
+    "lang": "ar",
+    "text": "تُظهر حالات الإصابات الدماغية أن تلف أي منطقة صغيرة في الدماغ يسبب فقداناً واضحاً في وظائف حيوية، مما يؤكد عمل جميع أجزائه وتكاملها."
+  },
+  {
+    "kb_id": "kb_brain_ten_percent_myth_ru",
+    "topic": "brain_ten_percent_myth",
+    "lang": "ru",
+    "text": "Нейробиологи установили, что даже во время сна большинство отделов коры и подкорковых структур головного мозга продолжают непрерывно обмениваться электрическими импульсами."
+  },
+  {
+    "kb_id": "kb_earth_shape_spheroid_en",
+    "topic": "earth_shape_spheroid",
+    "lang": "en",
+    "text": "Direct satellite photography, global circumnavigation, and gravity measurements prove that Earth is an oblate spheroid slightly flattened at the poles, not flat."
+  },
+  {
+    "kb_id": "kb_earth_shape_spheroid_hi",
+    "topic": "earth_shape_spheroid",
+    "lang": "hi",
+    "text": "चंद्र ग्रहण के दौरान चंद्रमा पर पड़ने वाली पृथ्वी की छाया हमेशा गोलाकार होती है, जो किसी भी कोण से पृथ्वी के गोल आकार का प्रत्यक्ष प्रमाण देती है।"
+  },
+  {
+    "kb_id": "kb_earth_shape_spheroid_ar",
+    "topic": "earth_shape_spheroid",
+    "lang": "ar",
+    "text": "تختلف مواقع النجوم المرئية عند السفر شمالاً أو جنوباً وتختفي السفن تدريجياً من أسفل إلى أعلى عند الأفق نتيجة الانحناء الكروي المستمر لسطح الأرض."
+  },
+  {
+    "kb_id": "kb_earth_shape_spheroid_ru",
+    "topic": "earth_shape_spheroid",
+    "lang": "ru",
+    "text": "Из-за суточного вращения вокруг своей оси Земля имеет форму геоида, экваториальный радиус которого примерно на двадцать один километр больше полярного."
+  },
+  {
+    "kb_id": "kb_apollo_moon_landing_en",
+    "topic": "apollo_moon_landing",
+    "lang": "en",
+    "text": "Twelve astronauts walked on the Moon during NASA's Apollo program between 1969 and 1972, returning 382 kilograms of lunar rock samples verified by laboratories worldwide."
+  },
+  {
+    "kb_id": "kb_apollo_moon_landing_hi",
+    "topic": "apollo_moon_landing",
+    "lang": "hi",
+    "text": "अंतरिक्ष यानों द्वारा ली गई उच्च-रिज़ॉल्यूशन तस्वीरों में आज भी चंद्रमा की सतह पर अपोलो लैंडिंग मॉड्यूल के निशान और अंतरिक्ष यात्रियों के पैरों के रास्ते साफ दिखते हैं।"
+  },
+  {
+    "kb_id": "kb_apollo_moon_landing_ar",
+    "topic": "apollo_moon_landing",
+    "lang": "ar",
+    "text": "ما زالت المراصد الأرضية تقيس المسافة إلى القمر بدقة المليمتر باستخدام عاكسات الليزر التي وضعها رواد بعثات أبولو على سطحه."
+  },
+  {
+    "kb_id": "kb_apollo_moon_landing_ru",
+    "topic": "apollo_moon_landing",
+    "lang": "ru",
+    "text": "Советские станции слежения в 1969 году независимо принимали радиотелеметрию и телевизионный сигнал экспедиции Аполлон-11 непосредственно с поверхности Луны."
+  },
+  {
+    "kb_id": "kb_earth_seasons_tilt_en",
+    "topic": "earth_seasons_tilt",
+    "lang": "en",
+    "text": "Earth's seasons are caused by the 23.5-degree tilt of its rotational axis relative to its orbital plane, not by changes in Earth's distance from the Sun."
+  },
+  {
+    "kb_id": "kb_earth_seasons_tilt_hi",
+    "topic": "earth_seasons_tilt",
+    "lang": "hi",
+    "text": "पृथ्वी जनवरी के शुरुआती दिनों में सूर्य के सबसे निकट होती है, फिर भी उस समय उत्तरी गोलार्ध में कड़ाके की सर्दी पड़ती है क्योंकि वह सूर्य से विपरीत दिशा में झुका होता है।"
+  },
+  {
+    "kb_id": "kb_earth_seasons_tilt_ar",
+    "topic": "earth_seasons_tilt",
+    "lang": "ar",
+    "text": "عندما يميل نصف الكرة الشمالي نحو الشمس في شهر يونيو تزداد ساعات النهار وتسقط الأشعة بزاوية عمودية مسببة فصل الصيف بينما يسود الشتاء في النصف الجنوبي."
+  },
+  {
+    "kb_id": "kb_earth_seasons_tilt_ru",
+    "topic": "earth_seasons_tilt",
+    "lang": "ru",
+    "text": "Наклон земной оси определяет смену времён года, распределяя угол падения солнечных лучей и продолжительность светового дня в Северном и Южном полушариях."
+  },
+  {
+    "kb_id": "kb_moon_far_side_sunlight_en",
+    "topic": "moon_far_side_sunlight",
+    "lang": "en",
+    "text": "The far side of the Moon receives the same amount of sunlight as the near side over a lunar month; it is never permanently dark."
+  },
+  {
+    "kb_id": "kb_moon_far_side_sunlight_hi",
+    "topic": "moon_far_side_sunlight",
+    "lang": "hi",
+    "text": "अमावस्या के दिन जब पृथ्वी से चंद्रमा का निकटवर्ती भाग अंधकार में होता है, तब चंद्रमा के दूर वाले हिस्से पर सूर्य की पूरी रोशनी चमक रही होती है।"
+  },
+  {
+    "kb_id": "kb_moon_far_side_sunlight_ar",
+    "topic": "moon_far_side_sunlight",
+    "lang": "ar",
+    "text": "يدور القمر حول محوره بنفس المدة التي يستغرقها للدوران حول الأرض، مما يخفي جانبه البعيد عن أنظارنا دون أن يمنع ضوء الشمس من الوصول إليه."
+  },
+  {
+    "kb_id": "kb_moon_far_side_sunlight_ru",
+    "topic": "moon_far_side_sunlight",
+    "lang": "ru",
+    "text": "Выражение «тёмная сторона Луны» означает лишь её невидимость с Земли, поскольку смена дня и ночи на обратной стороне происходит каждые четырнадцать земных суток."
+  },
+  {
+    "kb_id": "kb_sun_true_color_en",
+    "topic": "sun_true_color",
+    "lang": "en",
+    "text": "The Sun emits all visible wavelengths roughly evenly and appears pure white when viewed from space, only looking yellow or orange near the horizon due to Earth's atmosphere."
+  },
+  {
+    "kb_id": "kb_sun_true_color_hi",
+    "topic": "sun_true_color",
+    "lang": "hi",
+    "text": "पृथ्वी का वायुमंडल नीले और बैंगनी रंग की छोटी तरंगों को अधिक बिखेर देता है, जिसके कारण जमीन से देखने पर सफेद सूर्य हल्का पीला प्रतीत होता है।"
+  },
+  {
+    "kb_id": "kb_sun_true_color_ar",
+    "topic": "sun_true_color",
+    "lang": "ar",
+    "text": "يصل ذروة إشعاع الشمس إلى المنطقة الخضراء المائلة للزرقة في الطيف المرئي وتنتج عنه إضاءة بيضاء نقية توثقها صور رواد الفضاء خارج الغلاف الجوي."
+  },
+  {
+    "kb_id": "kb_sun_true_color_ru",
+    "topic": "sun_true_color",
+    "lang": "ru",
+    "text": "Астрономы классифицируют Солнце как звезду главной последовательности спектрального класса G2V, чьё истинное излучение вне атмосферы Земли воспринимается человеческим глазом как белое."
+  },
+  {
+    "kb_id": "kb_venus_hottest_planet_en",
+    "topic": "venus_hottest_planet",
+    "lang": "en",
+    "text": "Venus is the hottest planet in the Solar System with an average surface temperature around 465 degrees Celsius, hotter than Mercury despite being farther from the Sun."
+  },
+  {
+    "kb_id": "kb_venus_hottest_planet_hi",
+    "topic": "venus_hottest_planet",
+    "lang": "hi",
+    "text": "शुक्र ग्रह का अत्यंत घना कार्बन डाइऑक्साइड वायुमंडल अनियंत्रित ग्रीनहाउस प्रभाव पैदा करता है, जो सीसे को भी पिघला देने वाली भारी गर्मी को सतह पर रोके रखता है।"
+  },
+  {
+    "kb_id": "kb_venus_hottest_planet_ar",
+    "topic": "venus_hottest_planet",
+    "lang": "ar",
+    "text": "على الرغم من قرب عطارد من الشمس، تنخفض حرارته ليلاً إلى مئة وثمانين درجة تحت الصفر لغياب الغلاف الجوي بينما يبقى كوكب الزهرة ملتهباً ليلاً ونهاراً."
+  },
+  {
+    "kb_id": "kb_venus_hottest_planet_ru",
+    "topic": "venus_hottest_planet",
+    "lang": "ru",
+    "text": "Спускаемые аппараты серии «Венера» зафиксировали у поверхности планеты давление свыше девяноста атмосфер и экстремальный перегрев из-за плотных облаков серной кислоты и углекислого газа."
+  },
+  {
+    "kb_id": "kb_brightest_night_star_en",
+    "topic": "brightest_night_star",
+    "lang": "en",
+    "text": "Sirius is the brightest star in Earth's night sky with an apparent magnitude of minus 1.46, far outshining Polaris, the North Star."
+  },
+  {
+    "kb_id": "kb_brightest_night_star_hi",
+    "topic": "brightest_night_star",
+    "lang": "hi",
+    "text": "ध्रुव तारा उत्तरी आकाश में दिशा पहचानने के लिए प्रसिद्ध है, लेकिन चमक के मामले में यह केवल अड़तालीसवें स्थान के आसपास आता है और सिरियस से बहुत धुंधला है।"
+  },
+  {
+    "kb_id": "kb_brightest_night_star_ar",
+    "topic": "brightest_night_star",
+    "lang": "ar",
+    "text": "يقع نجم الشعرى اليمانية على مسافة ثماني سنوات ضوئية ونصف فقط من الأرض ويفوق سطوعه الظاهري سطوع نجم القطب الشمالي بأكثر من عشرين ضعفاً."
+  },
+  {
+    "kb_id": "kb_brightest_night_star_ru",
+    "topic": "brightest_night_star",
+    "lang": "ru",
+    "text": "Сириус в созвездии Большого Пса занимает первое место по видимой яркости на ночном небе, тогда как Полярная звезда ценится моряками именно за стабильное положение у полюса мира."
+  },
+  {
+    "kb_id": "kb_lightning_same_place_en",
+    "topic": "lightning_same_place",
+    "lang": "en",
+    "text": "Lightning frequently strikes the same place multiple times, especially tall conductive structures such as skyscrapers and radio towers."
+  },
+  {
+    "kb_id": "kb_lightning_same_place_hi",
+    "topic": "lightning_same_place",
+    "lang": "hi",
+    "text": "न्यूयॉर्क की एम्पायर स्टेट बिल्डिंग पर हर साल औसतन बीस से पच्चीस बार आकाशीय बिजली गिरती है, जिसे तड़ित चालक सुरक्षित रूप से जमीन में पहुंचा देते हैं।"
+  },
+  {
+    "kb_id": "kb_lightning_same_place_ar",
+    "topic": "lightning_same_place",
+    "lang": "ar",
+    "text": "تؤكد ملاحظات الأرصاد الجوية أن ومضة البرق الواحدة تتكون غالباً من عدة ضربات متتابعة تتبع نفس القناة المتأينة في الهواء خلال أجزاء من الثانية."
+  },
+  {
+    "kb_id": "kb_lightning_same_place_ru",
+    "topic": "lightning_same_place",
+    "lang": "ru",
+    "text": "Поговорка о том, что молния не бьёт дважды в одно и то же место, противоречит физике: высокие антенны и Останкинская телебашня принимают десятки разрядов ежегодно."
+  },
+  {
+    "kb_id": "kb_everest_vs_mauna_kea_en",
+    "topic": "everest_vs_mauna_kea",
+    "lang": "en",
+    "text": "Mount Everest reaches the highest elevation above sea level at 8,848.86 meters, whereas Mauna Kea in Hawaii is the tallest mountain from its oceanic base to its peak at over 10,200 meters."
+  },
+  {
+    "kb_id": "kb_everest_vs_mauna_kea_hi",
+    "topic": "everest_vs_mauna_kea",
+    "lang": "hi",
+    "text": "माउना केआ ज्वालामुखी का लगभग छह हजार मीटर हिस्सा प्रशांत महासागर के भीतर डूबा हुआ है, जिससे समुद्र तल से इसकी ऊंचाई चार हजार दो सौ सात मीटर ही दिखती है।"
+  },
+  {
+    "kb_id": "kb_everest_vs_mauna_kea_ar",
+    "topic": "everest_vs_mauna_kea",
+    "lang": "ar",
+    "text": "بسبب انتفاخ الأرض عند خط الاستواء، تعد قمة جبل تشيمبورازو في الإكوادور أبعد نقطة على سطح اليابسة عن مركز الأرض مقارنة بقمة إيفرست."
+  },
+  {
+    "kb_id": "kb_everest_vs_mauna_kea_ru",
+    "topic": "everest_vs_mauna_kea",
+    "lang": "ru",
+    "text": "Высоту Эвереста измеряют относительно уровня Мирового океана, и по этому стандартному геодезическому критерию он остаётся высочайшей вершиной планеты."
+  },
+  {
+    "kb_id": "kb_amazon_oxygen_myth_en",
+    "topic": "amazon_oxygen_myth",
+    "lang": "en",
+    "text": "Marine phytoplankton produce roughly half of Earth's oxygen, while the Amazon rainforest consumes nearly all the oxygen it generates through plant respiration and microbial decomposition."
+  },
+  {
+    "kb_id": "kb_amazon_oxygen_myth_hi",
+    "topic": "amazon_oxygen_myth",
+    "lang": "hi",
+    "text": "परिस्थितिकी वैज्ञानिकों के अनुसार अमेज़न के वर्षावन का शुद्ध ऑक्सीजन योगदान लगभग शून्य है, हालांकि यह कार्बन भंडारण और जैव विविधता के लिए अत्यंत महत्वपूर्ण है।"
+  },
+  {
+    "kb_id": "kb_amazon_oxygen_myth_ar",
+    "topic": "amazon_oxygen_myth",
+    "lang": "ar",
+    "text": "يحتوي الغلاف الجوي على مخزون هائل من الأكسجين يكفي لآلاف السنين، ويأتي معظمه من التمثيل الضوئي للعوالق البحرية الدقيقة في المحيطات وليس من الغابات الاستوائية وحدها."
+  },
+  {
+    "kb_id": "kb_amazon_oxygen_myth_ru",
+    "topic": "amazon_oxygen_myth",
+    "lang": "ru",
+    "text": "Учёные опровергли представление об Амазонии как об источнике двадцати процентов атмосферного кислорода: на самом деле зрелый тропический лес поглощает кислород почти в том же объёме, что и выделяет."
+  },
+  {
+    "kb_id": "kb_ozone_hole_recovery_en",
+    "topic": "ozone_hole_recovery",
+    "lang": "en",
+    "text": "Following the 1987 Montreal Protocol ban on chlorofluorocarbons, the stratospheric ozone layer is gradually recovering and is distinct from CO2-driven global warming."
+  },
+  {
+    "kb_id": "kb_ozone_hole_recovery_hi",
+    "topic": "ozone_hole_recovery",
+    "lang": "hi",
+    "text": "अंटार्कटिका के ऊपर ओज़ोन परत में होने वाला क्षरण मुख्य रूप से रेफ्रिजरेंट गैसों में मौजूद क्लोरीन और ब्रोमीन यौगिकों के कारण हुआ था, न कि कार्बन डाइऑक्साइड उत्सर्जन से।"
+  },
+  {
+    "kb_id": "kb_ozone_hole_recovery_ar",
+    "topic": "ozone_hole_recovery",
+    "lang": "ar",
+    "text": "تتوقع تقارير الأمم المتحدة عودة طبقة الأوزون فوق القارة القطبية الجنوبية إلى مستويات عام 1980 بحلول ستينيات القرن الحالي بفضل الالتزام العالمي بحظر المواد المستنفدة لها."
+  },
+  {
+    "kb_id": "kb_ozone_hole_recovery_ru",
+    "topic": "ozone_hole_recovery",
+    "lang": "ru",
+    "text": "Стратосферный озон защищает биосферу от жёсткого ультрафиолетового излучения Солнца, а сокращение озоновой дыры подтверждает эффективность международных экологических соглашений."
+  },
+  {
+    "kb_id": "kb_co2_fossil_fuels_en",
+    "topic": "co2_fossil_fuels",
+    "lang": "en",
+    "text": "Atmospheric carbon dioxide concentrations have risen by more than fifty percent above pre-industrial levels, exceeding 420 parts per million primarily from burning fossil fuels."
+  },
+  {
+    "kb_id": "kb_co2_fossil_fuels_hi",
+    "topic": "co2_fossil_fuels",
+    "lang": "hi",
+    "text": "हवाई की मौना लोआ वेधशाला के निरंतर माप और बर्फ के कोर विश्लेषण दिखाते हैं कि कोयला, तेल और प्राकृतिक गैस जलाने से वायुमंडल में कार्बन का स्तर तेजी से बढ़ा है।"
+  },
+  {
+    "kb_id": "kb_co2_fossil_fuels_ar",
+    "topic": "co2_fossil_fuels",
+    "lang": "ar",
+    "text": "تؤكد قياسات نظائر الكربون في الغلاف الجوي أن الزيادة الحادة في غاز ثاني أكسيد الكربون ناتجة عن الوقود الأحفوري وليس عن النشاط البركاني الطبيعي."
+  },
+  {
+    "kb_id": "kb_co2_fossil_fuels_ru",
+    "topic": "co2_fossil_fuels",
+    "lang": "ru",
+    "text": "Современная концентрация углекислого газа в атмосфере является максимальной как минимум за последние восемьсот тысяч лет истории Земли, что усиливает парниковый эффект."
+  },
+  {
+    "kb_id": "kb_ev_lifecycle_emissions_en",
+    "topic": "ev_lifecycle_emissions",
+    "lang": "en",
+    "text": "Lifecycle assessments by the IEA and IPCC show that battery electric vehicles produce substantially lower lifetime greenhouse gas emissions than internal combustion cars across almost all regional electricity grids."
+  },
+  {
+    "kb_id": "kb_ev_lifecycle_emissions_hi",
+    "topic": "ev_lifecycle_emissions",
+    "lang": "hi",
+    "text": "यद्यपि बैटरी निर्माण में प्रारंभिक ऊर्जा खर्च अधिक होता है, फिर भी इलेक्ट्रिक कारें अपने जीवनकाल में सत्तर से अस्सी प्रतिशत तक कम कार्बन उत्सर्जन करती हैं।"
+  },
+  {
+    "kb_id": "kb_ev_lifecycle_emissions_ar",
+    "topic": "ev_lifecycle_emissions",
+    "lang": "ar",
+    "text": "تتفوق المحركات الكهربائية في كفاءة تحويل الطاقة بأكثر من ثلاث مرات مقارنة بمحركات البنزين، مما يخفض البصمة الكربونية الإجمالية حتى عند استخدام مزيج طاقة مختلط."
+  },
+  {
+    "kb_id": "kb_ev_lifecycle_emissions_ru",
+    "topic": "ev_lifecycle_emissions",
+    "lang": "ru",
+    "text": "Расчёты полного жизненного цикла опровергают миф о том, что электромобили загрязняют климат сильнее бензиновых аналогов; углеродный след производства батарей окупается за первые двадцать-тридцать тысяч километров пробега."
+  },
+  {
+    "kb_id": "kb_water_boiling_altitude_en",
+    "topic": "water_boiling_altitude",
+    "lang": "en",
+    "text": "Pure water boils at 100 degrees Celsius at standard sea-level atmospheric pressure, but boils at lower temperatures at high altitudes because air pressure decreases with elevation."
+  },
+  {
+    "kb_id": "kb_water_boiling_altitude_hi",
+    "topic": "water_boiling_altitude",
+    "lang": "hi",
+    "text": "माउंट एवरेस्ट के शिखर पर कम वायुमंडलीय दबाव के कारण पानी लगभग सत्तर डिग्री सेल्सियस तापमान पर ही उबलने लगता है।"
+  },
+  {
+    "kb_id": "kb_water_boiling_altitude_ar",
+    "topic": "water_boiling_altitude",
+    "lang": "ar",
+    "text": "تستخدم أواني الضغط في الطهي لرفع الضغط فوق سطح السائل، مما يسمح للماء بالوصول إلى درجات حرارة أعلى من مئة درجة مئوية دون تبخر فوري."
+  },
+  {
+    "kb_id": "kb_water_boiling_altitude_ru",
+    "topic": "water_boiling_altitude",
+    "lang": "ru",
+    "text": "Температура кипения жидкости зависит от внешнего давления: в горах на высоте трёх тысяч метров вода закипает уже при девяноста градусах Цельсия."
+  },
+  {
+    "kb_id": "kb_glass_amorphous_solid_en",
+    "topic": "glass_amorphous_solid",
+    "lang": "en",
+    "text": "Window glass is an amorphous solid rather than a slow-flowing liquid; thicker bottom edges in medieval cathedral windows resulted from early crown-glass manufacturing methods."
+  },
+  {
+    "kb_id": "kb_glass_amorphous_solid_hi",
+    "topic": "glass_amorphous_solid",
+    "lang": "hi",
+    "text": "भौतिक विज्ञान के अनुसार कमरे के तापमान पर कांच के अणु अपनी जगह पर जमे रहते हैं और अरबों वर्षों में भी उनमें कोई मापने योग्य प्रवाह नहीं होता।"
+  },
+  {
+    "kb_id": "kb_glass_amorphous_solid_ar",
+    "topic": "glass_amorphous_solid",
+    "lang": "ar",
+    "text": "كان الصناع القدماء يضعون الحافة الأثقل من ألواح الزجاج المصنوعة يدوياً في الأسفل لتحقيق التوازن، وليس بسبب ذوبان الزجاج أو انسيابه بفعل الجاذبية."
+  },
+  {
+    "kb_id": "kb_glass_amorphous_solid_ru",
+    "topic": "glass_amorphous_solid",
+    "lang": "ru",
+    "text": "Высокоточные оптические зеркала телескопов сохраняют нанометровую геометрию десятилетиями, что полностью опровергает миф о текучести стекла при комнатной температуре."
+  },
+  {
+    "kb_id": "kb_goldfish_memory_en",
+    "topic": "goldfish_memory",
+    "lang": "en",
+    "text": "Controlled animal behavior experiments prove that goldfish retain spatial and feeding memories for several months, contradicting the popular myth of a three-second memory span."
+  },
+  {
+    "kb_id": "kb_goldfish_memory_hi",
+    "topic": "goldfish_memory",
+    "lang": "hi",
+    "text": "वैज्ञानिक परीक्षणों में सुनहरी मछलियों ने भोजन प्राप्त करने के लिए रंग, ध्वनि संकेत और भूलभुलैया के रास्ते महीनों तक सटीकता से याद रखे।"
+  },
+  {
+    "kb_id": "kb_goldfish_memory_ar",
+    "topic": "goldfish_memory",
+    "lang": "ar",
+    "text": "أظهرت تجارب المختبرات أن الأسماك الذهبية تتذكر طرق الهروب من الشباك بعد مرور أكثر من خمسة أشهر على التجربة الأولى."
+  },
+  {
+    "kb_id": "kb_goldfish_memory_ru",
+    "topic": "goldfish_memory",
+    "lang": "ru",
+    "text": "Исследования когнитивных способностей рыб доказали, что золотые рыбки способны запоминать расписание кормления и сложные маршруты на месяцы вперёд."
+  },
+  {
+    "kb_id": "kb_bulls_color_blind_red_en",
+    "topic": "bulls_color_blind_red",
+    "lang": "en",
+    "text": "Bulls lack red-sensitive retinal cone receptors and are dichromatic color-blind to red; they charge at the rapid whipping motion of the matador's cape rather than its color."
+  },
+  {
+    "kb_id": "kb_bulls_color_blind_red_hi",
+    "topic": "bulls_color_blind_red",
+    "lang": "hi",
+    "text": "अन्य मवेशियों की तरह सांड भी लाल और हरे रंग में अंतर नहीं कर सकते और प्रयोगों में वे स्थिर लाल कपड़े के बजाय हिलते हुए सफेद या नीले कपड़े पर हमला करते हैं।"
+  },
+  {
+    "kb_id": "kb_bulls_color_blind_red_ar",
+    "topic": "bulls_color_blind_red",
+    "lang": "ar",
+    "text": "تُستخدم الوشاحات الحمراء في مصارعة الثيران تقليدياً لإخفاء بقع الدم وإثارة حماس الجمهور، بينما يستجيب الثور للحركة المفاجئة والتهديد الميداني."
+  },
+  {
+    "kb_id": "kb_bulls_color_blind_red_ru",
+    "topic": "bulls_color_blind_red",
+    "lang": "ru",
+    "text": "Зоологи подтверждают, что крупный рогатый скот обладает дихроматическим зрением и не различает красный спектр; животных провоцируют резкие взмахи ткани."
+  },
+  {
+    "kb_id": "kb_chameleon_color_reason_en",
+    "topic": "chameleon_color_reason",
+    "lang": "en",
+    "text": "Chameleons change skin colors primarily for social communication, courtship, and temperature regulation by tuning guanine nanocrystals in their skin, rather than solely to match backgrounds."
+  },
+  {
+    "kb_id": "kb_chameleon_color_reason_hi",
+    "topic": "chameleon_color_reason",
+    "lang": "hi",
+    "text": "गिरगिट की त्वचा में मौजूद इरिडोफोर कोशिकाओं के बीच की दूरी बदलने से प्रकाश का परावर्तन बदलता है, जिससे वह तनाव, आक्रामकता या गर्मी के अनुसार चमकीले रंग दिखाता है।"
+  },
+  {
+    "kb_id": "kb_chameleon_color_reason_ar",
+    "topic": "chameleon_color_reason",
+    "lang": "ar",
+    "text": "تظهر الحرابي ألواناً زاهية متباينة مع المحيط عند الدفاع عن منطقتها أو جذب الشريك بدلاً من الاختفاء التام كما يعتقد العامة."
+  },
+  {
+    "kb_id": "kb_chameleon_color_reason_ru",
+    "topic": "chameleon_color_reason",
+    "lang": "ru",
+    "text": "При похолодании хамелеоны темнеют для более эффективного поглощения солнечного тепла, а во время соперничества быстро перестраивают кристаллическую решётку пигментных клеток."
+  },
+  {
+    "kb_id": "kb_bats_not_blind_en",
+    "topic": "bats_not_blind",
+    "lang": "en",
+    "text": "Bats are not blind; all known bat species possess functional eyes, and many fruit-eating megabats rely primarily on sharp low-light vision rather than echolocation."
+  },
+  {
+    "kb_id": "kb_bats_not_blind_hi",
+    "topic": "bats_not_blind",
+    "lang": "hi",
+    "text": "चमगादड़ रात में कीड़े पकड़ने के लिए अल्ट्रासोनिक प्रतिध्वनि निर्धारण के साथ-साथ अपनी आंखों की दृष्टि का भी प्रभावी उपयोग करते हैं।"
+  },
+  {
+    "kb_id": "kb_bats_not_blind_ar",
+    "topic": "bats_not_blind",
+    "lang": "ar",
+    "text": "تمتلك جميع أنواع الخفافيش أعيناً عاملة تمكنها من الرؤية بوضوح في الإضاءة الخافتة، وبعض خفافيش الفاكهة لا تستخدم تحديد الموقع بالصدى على الإطلاق."
+  },
+  {
+    "kb_id": "kb_bats_not_blind_ru",
+    "topic": "bats_not_blind",
+    "lang": "ru",
+    "text": "Устойчивое выражение «слеп как летучая мышь» научно неверно: многие виды крыланов обладают отличным сумеречным зрением и даже различают ультрафиолет."
+  },
+  {
+    "kb_id": "kb_napoleon_height_en",
+    "topic": "napoleon_height",
+    "lang": "en",
+    "text": "Historical autopsy and measurement records show Napoleon Bonaparte stood about 1.68 to 1.69 meters tall, which was average or slightly above average for French men of the early nineteenth century."
+  },
+  {
+    "kb_id": "kb_napoleon_height_hi",
+    "topic": "napoleon_height",
+    "lang": "hi",
+    "text": "नेपोलियन के कद को लेकर गलतफहमी पुराने फ्रांसीसी इंच और ब्रिटिश इंच के अंतर के साथ-साथ ब्रिटिश व्यंग्यचित्रकारों के युद्धकालीन प्रचार के कारण फैली थी।"
+  },
+  {
+    "kb_id": "kb_napoleon_height_ar",
+    "topic": "napoleon_height",
+    "lang": "ar",
+    "text": "كان نابليون بونابرت يُحاط غالباً بحراس النخبة الإمبراطورية طوال القامة، مما أظهره قصيراً في اللوحات رغم أن طوله الفعلي كان طبيعياً جداً في عصره."
+  },
+  {
+    "kb_id": "kb_napoleon_height_ru",
+    "topic": "napoleon_height",
+    "lang": "ru",
+    "text": "В дореволюционной французской системе мер рост Наполеона составлял пять футов и два дюйма, что в современном метрическом пересчёте соответствует примерно ста шестидесяти девяти сантиметрам."
+  },
+  {
+    "kb_id": "kb_einstein_math_school_en",
+    "topic": "einstein_math_school",
+    "lang": "en",
+    "text": "Official school transcripts from Aarau and Munich confirm that Albert Einstein never failed mathematics and had already mastered differential and integral calculus before turning fifteen."
+  },
+  {
+    "kb_id": "kb_einstein_math_school_hi",
+    "topic": "einstein_math_school",
+    "lang": "hi",
+    "text": "स्विट्ज़रलैंड के स्कूल में ग्रेडिंग प्रणाली बदलने से लोग भ्रमित हुए, जहाँ अंक छह को सर्वोच्च माना जाता था और आइंस्टीन को बीजगणित व ज्यामिति में पूरे अंक मिले थे।"
+  },
+  {
+    "kb_id": "kb_einstein_math_school_ar",
+    "topic": "einstein_math_school",
+    "lang": "ar",
+    "text": "حين قُرئت شهادة أينشتاين لاحقاً، سخر هو نفسه من الشائعة مؤكداً أنه تفوق في الرياضيات منذ طفولته ولم يرسب في أي مادة حسابية."
+  },
+  {
+    "kb_id": "kb_einstein_math_school_ru",
+    "topic": "einstein_math_school",
+    "lang": "ru",
+    "text": "Архивные аттестаты доказывают, что Альберт Эйнштейн получал высшие оценки по физике и математике, а слух о его неуспеваемости возник из-за путаницы в швейцарской и немецкой шкалах баллов."
+  },
+  {
+    "kb_id": "kb_vitamin_c_colds_en",
+    "topic": "vitamin_c_colds",
+    "lang": "en",
+    "text": "Cochrane systematic reviews of dozens of clinical trials show that daily vitamin C supplements do not prevent common colds in the general population, though they may modestly shorten symptom duration."
+  },
+  {
+    "kb_id": "kb_vitamin_c_colds_hi",
+    "topic": "vitamin_c_colds",
+    "lang": "hi",
+    "text": "सर्दियों में सामान्य लोगों द्वारा विटामिन सी की गोलियां खाने से सर्दी-जुकाम होने की संभावना में कोई खास कमी नहीं आती, सिवाय अत्यधिक शारीरिक श्रम करने वाले एथलीटों के।"
+  },
+  {
+    "kb_id": "kb_vitamin_c_colds_ar",
+    "topic": "vitamin_c_colds",
+    "lang": "ar",
+    "text": "تشير التجارب السريرية إلى أن بدء تناول فيتامين سي بعد ظهور أعراض الزكام لا يوقف المرض ولا يقلل شدته بصورة ملموسة."
+  },
+  {
+    "kb_id": "kb_vitamin_c_colds_ru",
+    "topic": "vitamin_c_colds",
+    "lang": "ru",
+    "text": "Масштабные метаанализы показали, что регулярный приём аскорбиновой кислоты не снижает частоту простудных заболеваний у обычных взрослых, лишь незначительно ускоряя выздоровление."
+  },
+  {
+    "kb_id": "kb_pasteurization_milk_safety_en",
+    "topic": "pasteurization_milk_safety",
+    "lang": "en",
+    "text": "Food safety agencies confirm that pasteurization destroys harmful pathogens such as Salmonella, E. coli, and Listeria in milk while preserving its protein, calcium, and major vitamins."
+  },
+  {
+    "kb_id": "kb_pasteurization_milk_safety_hi",
+    "topic": "pasteurization_milk_safety",
+    "lang": "hi",
+    "text": "कच्चे दूध में मौजूद खतरनाक बैक्टीरिया को नष्ट करने के लिए पाश्चुरीकरण में दूध को कुछ सेकंड तक नियंत्रित तापमान पर गर्म किया जाता है जिससे पोषण मूल्य बना रहता है।"
+  },
+  {
+    "kb_id": "kb_pasteurization_milk_safety_ar",
+    "topic": "pasteurization_milk_safety",
+    "lang": "ar",
+    "text": "تحذر هيئات الغذاء والدواء من شرب الحليب غير المبستر لارتباطه بتفشي التسمم الغذائي والسل البقري، مؤكدة أن البسترة لا تسبب حساسية اللاكتوز."
+  },
+  {
+    "kb_id": "kb_pasteurization_milk_safety_ru",
+    "topic": "pasteurization_milk_safety",
+    "lang": "ru",
+    "text": "Микробиологи отмечают, что кратковременный нагрев при пастеризации уничтожает возбудителей бруцеллёза и сальмонеллёза, оставляя аминокислоты и кальций молока практически без изменений."
+  },
+  {
+    "kb_id": "kb_antibiotic_resistance_cause_en",
+    "topic": "antibiotic_resistance_cause",
+    "lang": "en",
+    "text": "Antibiotic resistance occurs when bacteria evolve mechanisms to survive drugs, not when a human body becomes immune to antibiotics."
+  },
+  {
+    "kb_id": "kb_antibiotic_resistance_cause_hi",
+    "topic": "antibiotic_resistance_cause",
+    "lang": "hi",
+    "text": "चिकित्सा और पशुपालन में एंटीबायोटिक दवाओं के अत्यधिक व अनावश्यक उपयोग से प्रतिरोधी जीवाणु तेजी से पनपते हैं और दूसरों में फैल सकते हैं।"
+  },
+  {
+    "kb_id": "kb_antibiotic_resistance_cause_ar",
+    "topic": "antibiotic_resistance_cause",
+    "lang": "ar",
+    "text": "يمكن للبكتيريا المقاومة للمضادات الحيوية أن تصيب حتى الأشخاص الذين لم يتناولوا أي دواء من قبل لأن المقاومة صفة وراثية في الميكروب نفسه."
+  },
+  {
+    "kb_id": "kb_antibiotic_resistance_cause_ru",
+    "topic": "antibiotic_resistance_cause",
+    "lang": "ru",
+    "text": "Всемирная организация здравоохранения относит устойчивость бактерий к противомикробным препаратам к числу главных глобальных угроз, вызываемых бесконтрольным приёмом антибиотиков."
+  },
+  {
+    "kb_id": "kb_drinking_saltwater_dehydration_en",
+    "topic": "drinking_saltwater_dehydration",
+    "lang": "en",
+    "text": "Drinking ocean seawater accelerates dehydration because human kidneys must excrete more freshwater than was consumed in order to flush out the high concentration of dissolved salt."
+  },
+  {
+    "kb_id": "kb_drinking_saltwater_dehydration_hi",
+    "topic": "drinking_saltwater_dehydration",
+    "lang": "hi",
+    "text": "समुद्री जल में लगभग तीन दशमलव पांच प्रतिशत नमक होता है, जो मानव रक्त की सहनशीलता से कहीं अधिक है और कोशिकाओं से पानी खींचकर निर्जलीकरण बढ़ाता है।"
+  },
+  {
+    "kb_id": "kb_drinking_saltwater_dehydration_ar",
+    "topic": "drinking_saltwater_dehydration",
+    "lang": "ar",
+    "text": "لا تستطيع الكلى البشرية إنتاج بول بملوحة تتجاوز ملوحة مياه البحر، لذا يؤدي شرب الماء المالح مباشرة إلى فشل عضوي وعطش قاتل ما لم يُحلّ أولاً."
+  },
+  {
+    "kb_id": "kb_drinking_saltwater_dehydration_ru",
+    "topic": "drinking_saltwater_dehydration",
+    "lang": "ru",
+    "text": "Физиологи объясняют, что при употреблении солёной морской воды организм теряет собственную влагу через почки быстрее, чем получает её с питьём."
+  },
+  {
+    "kb_id": "kb_oceans_earth_surface_en",
+    "topic": "oceans_earth_surface",
+    "lang": "en",
+    "text": "Oceans cover about seventy-one percent of Earth's surface and hold roughly 96.5 percent of all water on the planet, while freshwater makes up only about 2.5 percent."
+  },
+  {
+    "kb_id": "kb_oceans_earth_surface_hi",
+    "topic": "oceans_earth_surface",
+    "lang": "hi",
+    "text": "पृथ्वी के कुल मीठे पानी का अधिकांश हिस्सा नदियों या झीलों के बजाय ध्रुवीय बर्फ की चादरों, ग्लेशियरों और गहरे भूजल में जमा हुआ है।"
+  },
+  {
+    "kb_id": "kb_oceans_earth_surface_ar",
+    "topic": "oceans_earth_surface",
+    "lang": "ar",
+    "text": "تشكل المحيطات الخمسة المتصلة نظاماً مائياً شاسعاً يغطي قرابة ثلاثة أرباع الكوكب وينظم مناخ الأرض ودرجات حرارتها العالمية."
+  },
+  {
+    "kb_id": "kb_oceans_earth_surface_ru",
+    "topic": "oceans_earth_surface",
+    "lang": "ru",
+    "text": "Согласно данным океанографических обзоров, доступная пресная вода в реках и озёрах составляет менее одного процента от всех водных ресурсов Земли."
+  },
+  {
+    "kb_id": "kb_speed_of_light_vacuum_en",
+    "topic": "speed_of_light_vacuum",
+    "lang": "en",
+    "text": "The speed of light in a vacuum is defined as exactly 299,792,458 meters per second, and light travels more slowly when passing through transparent media such as water or glass."
+  },
+  {
+    "kb_id": "kb_speed_of_light_vacuum_hi",
+    "topic": "speed_of_light_vacuum",
+    "lang": "hi",
+    "text": "विशेष सापेक्षता के सिद्धांत के अनुसार निर्वात में प्रकाश की गति ब्रह्मांड में किसी भी ऊर्जा या सूचना के संचरण की अधिकतम सीमा है।"
+  },
+  {
+    "kb_id": "kb_speed_of_light_vacuum_ar",
+    "topic": "speed_of_light_vacuum",
+    "lang": "ar",
+    "text": "تقطع أشعة الضوء المسافة بين الشمس والأرض في نحو ثماني دقائق وعشرين ثانية، وتتباطأ سرعتها داخل الماء لتصل إلى ثلاثة أرباع سرعتها في الفراغ."
+  },
+  {
+    "kb_id": "kb_speed_of_light_vacuum_ru",
+    "topic": "speed_of_light_vacuum",
+    "lang": "ru",
+    "text": "В оптически плотных средах, например в алмазе или стекле, фазовая скорость света заметно снижается пропорционально показателю преломления материала."
+  },
+  {
+    "kb_id": "kb_marathon_standard_distance_en",
+    "topic": "marathon_standard_distance",
+    "lang": "en",
+    "text": "World Athletics standardized the official marathon race distance at 42.195 kilometers in 1921, matching the 26-mile 385-yard course run at the 1908 London Olympic Games."
+  },
+  {
+    "kb_id": "kb_marathon_standard_distance_hi",
+    "topic": "marathon_standard_distance",
+    "lang": "hi",
+    "text": "प्रमुख अंतरराष्ट्रीय मैराथन प्रतियोगिताओं में धावक बयालीस दशमलव एक नौ पांच किलोमीटर की मानक दूरी विभिन्न मौसम और सड़क परिस्थितियों में पूरी करते हैं।"
+  },
+  {
+    "kb_id": "kb_marathon_standard_distance_ar",
+    "topic": "marathon_standard_distance",
+    "lang": "ar",
+    "text": "تُحسب نتائج سباقات الماراثون الأولمبية رسمياً على مسار يمتد لاثنين وأربعين كيلومتراً ومئة وخمسة وتسعين متراً وسط تشجيع الجماهير على جانبي الطريق."
+  },
+  {
+    "kb_id": "kb_marathon_standard_distance_ru",
+    "topic": "marathon_standard_distance",
+    "lang": "ru",
+    "text": "Официальная дистанция олимпийского марафона составляет сорок два километра сто девяносто пять метров и проводится на шоссейных трассах при участии бегунов и зрителей."
+  },
+  {
+    "kb_id": "kb_fare_free_public_transit_en",
+    "topic": "fare_free_public_transit",
+    "lang": "en",
+    "text": "Luxembourg became the first country to make all public buses and trains fare-free nationwide in 2020, whereas most municipal transit bills only fund targeted discounts rather than eliminating every bus fare immediately."
+  },
+  {
+    "kb_id": "kb_fare_free_public_transit_hi",
+    "topic": "fare_free_public_transit",
+    "lang": "hi",
+    "text": "ज्यादातर शहरों के परिवहन विधेयकों में छात्रों या वरिष्ठ नागरिकों के लिए आंशिक किराया छूट लागू की जाती है, जबकि सभी शहरी क्षेत्रों में तुरंत मुफ्त बस सेवा बेहद दुर्लभ है।"
+  },
+  {
+    "kb_id": "kb_fare_free_public_transit_ar",
+    "topic": "fare_free_public_transit",
+    "lang": "ar",
+    "text": "باستثناء حالات نادرة مثل لوكسمبورغ وتالين، تواصل معظم البلديات تحصيل تذاكر النقل العام مع تقديم دعم مرحلي بدلاً من إلغاء جميع الأجور دفعة واحدة."
+  },
+  {
+    "kb_id": "kb_fare_free_public_transit_ru",
+    "topic": "fare_free_public_transit",
+    "lang": "ru",
+    "text": "Муниципальные транспортные реформы в большинстве мегаполисов вводят льготные проездные или пересадочные тарифы, не отменяя полностью плату за проезд во всех городских автобусах."
+  }
+]

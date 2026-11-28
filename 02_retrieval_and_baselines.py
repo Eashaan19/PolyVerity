@@ -21,7 +21,7 @@ from sklearn.pipeline import FeatureUnion, Pipeline
 
 import config as _pv_config
 
-if not hasattr(_pv_config, "FastBM25Scorer"):
+if not hasattr(_pv_config, "FastBM25Scorer") or not hasattr(_pv_config, "sync_curated_kb_index"):
     importlib.reload(_pv_config)
 
 from config import (
@@ -40,6 +40,7 @@ from config import (
     mount_drive_if_colab,
     normalize_text,
     set_seed,
+    sync_curated_kb_index,
 )
 
 CHUNK_SIZE = 4096
@@ -527,11 +528,16 @@ def train_classical_baselines(
 # ---------------------------------------------------------------------------
 # Entry Point
 # ---------------------------------------------------------------------------
-def main(force: bool = False, allow_cpu: bool = False) -> dict[str, Path]:
+def main(force: bool = False, allow_cpu: bool = False, sync_kb: bool = False) -> dict[str, Path]:
     mount_drive_if_colab()
     paths = ensure_dirs()
     set_seed(SEED)
     device = assert_gpu_available(allow_cpu=allow_cpu)
+
+    if sync_kb:
+        sync_curated_kb_index(paths=paths, device=device)
+        print("[02] Curated KB sync complete.")
+        return paths
 
     import faiss
     from sentence_transformers import SentenceTransformer
@@ -630,5 +636,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="PolyVerity Step 02: BGE-M3 Retrieval & Classical Baselines")
     parser.add_argument("--force", action="store_true", help="Force rebuild indices and baselines")
     parser.add_argument("--allow-cpu", action="store_true", help="Allow CPU fallback for debugging")
+    parser.add_argument("--sync-kb", action="store_true", help="Incrementally sync curated KB passages into FAISS & corpus")
     args = parser.parse_args()
-    main(force=args.force, allow_cpu=args.allow_cpu)
+    main(force=args.force, allow_cpu=args.allow_cpu, sync_kb=args.sync_kb)

@@ -57,6 +57,10 @@ LABEL_ID2STR: dict[int, str] = {
 }
 LABEL_STR2ID: dict[str, int] = {v: k for k, v in LABEL_ID2STR.items()}
 ABSTAIN_LABEL = "Unverified / Low Confidence"
+NO_EVIDENCE_LABEL = "No Relevant Evidence Found"
+MIN_EVIDENCE_SIMILARITY = 0.60
+EVIDENCE_DEDUP_COSINE = 0.88
+EVIDENCE_DEDUP_JACCARD = 0.65
 VALID_LABELS: set[int] = {0, 1, 2}
 
 # facebook/xnli integer labels: 0=entailment, 1=neutral, 2=contradiction
@@ -193,6 +197,7 @@ def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
         "threshold_json": models_dir / "threshold.json",
         "nllb_cache": translations_dir / "nllb_cache.parquet",
         "demo_cache": results_dir / "demo_cache.json",
+        "curated_kb": Path(__file__).resolve().parent / "kb" / "curated_factual_passages.json",
     }
 
 
@@ -638,6 +643,233 @@ def apply_abstention(probs: np.ndarray, threshold: float) -> tuple[str, float, i
     if conf < float(threshold):
         return ABSTAIN_LABEL, conf, pred_id
     return LABEL_ID2STR[pred_id], conf, pred_id
+
+
+# ---------------------------------------------------------------------------
+# Curated Multilingual Factual KB, Deduplication & Relevance Gate Helpers
+# ---------------------------------------------------------------------------
+_DATE_PREFIX_RE = re.compile(
+    r"^(?:\d{1,2}\s+(?:de\s+)?[A-Za-zÀ-ÿ]+\.?(?:\s+de)?\s+\d{4}|"
+    r"[A-Za-z]+\s+\d{1,2},\s*\d{4}|\d+\s+(?:day|days|hour|hours)\s+ago)\s*[—–-]\s*",
+    flags=re.IGNORECASE,
+)
+
+
+def load_curated_kb(kb_path: str | Path | None = None) -> list[dict[str, str]]:
+    """Load curated multilingual factual passages from kb/curated_factual_passages.json."""
+    path = Path(kb_path) if kb_path is not None else get_paths()["curated_kb"]
+    if not path.exists():
+        return []
+    with open(path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    entries: list[dict[str, str]] = []
+    for item in raw:
+        txt = normalize_text(item.get("text", ""))
+        lang = str(item.get("lang", "")).strip()
+        kb_id = str(item.get("kb_id", "")).strip()
+        topic = str(item.get("topic", "")).strip()
+        if txt and lang in LANGS:
+            entries.append({"kb_id": kb_id, "topic": topic, "lang": lang, "text": txt})
+    return entries
+
+
+def strip_snippet_boilerplate(text: str) -> str:
+    """Strip common leading search-snippet date stamps before duplicate comparison."""
+    cleaned = normalize_text(text)
+    cleaned = _DATE_PREFIX_RE.sub("", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def token_jaccard(a: str, b: str) -> float:
+    """Compute Unicode word-token Jaccard similarity after boilerplate stripping."""
+    ta = set(re.findall(r"\w+", strip_snippet_boilerplate(a), flags=re.UNICODE))
+    tb = set(re.findall(r"\w+", strip_snippet_boilerplate(b), flags=re.UNICODE))
+    if not ta or not tb:
+        return 0.0
+    return float(len(ta & tb) / len(ta | tb))
+
+
+def select_diverse_evidences(
+    scores_1d: Sequence[float],
+    idxs_1d: Sequence[int],
+    corpus_ids: Sequence[str],
+    doc_text_map: dict[str, str],
+    doc_lang_map: dict[str, str],
+    faiss_index: Any | None = None,
+    min_score: float = MIN_EVIDENCE_SIMILARITY,
+    top_k: int = 3,
+    dedup_cosine: float = EVIDENCE_DEDUP_COSINE,
+    dedup_jaccard: float = EVIDENCE_DEDUP_JACCARD,
+) -> tuple[list[dict[str, Any]], float]:
+    """Filter retrieved passages by min_score and remove textual & cross-lingual vector duplicates."""
+    best_raw_score = 0.0
+    has_valid = False
+    for sc, idx in zip(scores_1d, idxs_1d):
+        if int(idx) >= 0:
+            val = float(sc)
+            if not has_valid or val > best_raw_score:
+                best_raw_score = val
+                has_valid = True
+
+    selected: list[dict[str, Any]] = []
+    selected_vecs: list[np.ndarray] = []
+    seen_norm_texts: set[str] = set()
+    can_reconstruct = faiss_index is not None and hasattr(faiss_index, "reconstruct")
+
+    for sc, doc_idx in zip(scores_1d, idxs_1d):
+        idx_int = int(doc_idx)
+        score_val = float(sc)
+        if idx_int < 0 or score_val < float(min_score):
+            continue
+
+        did = str(corpus_ids[idx_int])
+        txt = doc_text_map.get(did, "")
+        ev_lang = doc_lang_map.get(did, "en")
+        if not txt:
+            continue
+
+        norm_txt = strip_snippet_boilerplate(txt)
+        if norm_txt in seen_norm_texts:
+            continue
+        if any(token_jaccard(txt, prev["text"]) >= dedup_jaccard for prev in selected):
+            continue
+
+        cand_vec: np.ndarray | None = None
+        if can_reconstruct:
+            try:
+                raw_v = np.asarray(faiss_index.reconstruct(idx_int), dtype=np.float32)
+                norm_v = float(np.linalg.norm(raw_v))
+                if norm_v > 0:
+                    cand_vec = raw_v / norm_v
+                if cand_vec is not None and any(
+                    float(np.dot(cand_vec, prev_v)) >= dedup_cosine for prev_v in selected_vecs
+                ):
+                    continue
+            except Exception:
+                cand_vec = None
+
+        seen_norm_texts.add(norm_txt)
+        if cand_vec is not None:
+            selected_vecs.append(cand_vec)
+        selected.append(
+            {
+                "doc_id": did,
+                "lang": ev_lang,
+                "score": score_val,
+                "text": txt,
+            }
+        )
+        if len(selected) >= top_k:
+            break
+
+    return selected, (best_raw_score if has_valid else 0.0)
+
+
+def sync_curated_kb_index(
+    paths: dict[str, Path] | None = None,
+    bge_model: Any | None = None,
+    device: str | None = None,
+) -> int:
+    """Idempotently append missing curated KB passages to corpus.parquet, FAISS, and bm25.pkl."""
+    resolved = paths or get_paths()
+    kb_entries = load_curated_kb(resolved.get("curated_kb"))
+    if not kb_entries:
+        return 0
+    if (
+        not resolved["corpus"].exists()
+        or not resolved["faiss_index"].exists()
+        or not resolved["corpus_ids"].exists()
+    ):
+        return 0
+
+    import faiss
+    from sentence_transformers import SentenceTransformer
+
+    corpus_df = pd.read_parquet(resolved["corpus"])
+    faiss_index = faiss.read_index(str(resolved["faiss_index"]))
+    corpus_ids = np.load(resolved["corpus_ids"], allow_pickle=True).astype(str).tolist()
+
+    existing_keys = set(zip(corpus_df["lang"].astype(str), corpus_df["text"].map(normalize_text)))
+    missing = [
+        e for e in kb_entries if (e["lang"], normalize_text(e["text"])) not in existing_keys
+    ]
+    if not missing and faiss_index.ntotal == len(corpus_df):
+        return 0
+
+    existing_ids = set(corpus_df["doc_id"].astype(str))
+    new_rows: list[dict[str, str]] = []
+    for i, entry in enumerate(missing):
+        base_id = entry["kb_id"] or f"kb_{entry['lang']}_{i:04d}"
+        doc_id = base_id if base_id.startswith("kb_") else f"kb_{base_id}"
+        while doc_id in existing_ids:
+            doc_id = f"{doc_id}_{i}"
+        existing_ids.add(doc_id)
+        new_rows.append(
+            {
+                "doc_id": doc_id,
+                "lang": entry["lang"],
+                "text": normalize_text(entry["text"]),
+                "source": "curated_kb",
+            }
+        )
+
+    if not new_rows:
+        return 0
+
+    owns_model = bge_model is None
+    if owns_model:
+        import torch
+
+        target_dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = get_torch_dtype() if target_dev == "cuda" else torch.float32
+        bge_model = SentenceTransformer(
+            BGE_MODEL_NAME,
+            device=target_dev,
+            model_kwargs={"torch_dtype": dtype},
+        )
+        bge_model.max_seq_length = MAX_BGE_LEN
+
+    try:
+        new_texts = [r["text"] for r in new_rows]
+        new_vecs = bge_model.encode(
+            new_texts,
+            batch_size=32,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+            convert_to_numpy=True,
+        ).astype(np.float32)
+    finally:
+        if owns_model:
+            free_gpu(bge_model)
+
+    new_df = pd.DataFrame(new_rows, columns=["doc_id", "lang", "text", "source"])
+    updated_corpus = pd.concat([corpus_df, new_df], ignore_index=True)
+    updated_ids = np.asarray(corpus_ids + [r["doc_id"] for r in new_rows], dtype=object)
+
+    faiss_index.add(new_vecs)
+    faiss.write_index(faiss_index, str(resolved["faiss_index"]))
+    np.save(resolved["corpus_ids"], updated_ids)
+    updated_corpus.to_parquet(resolved["corpus"], index=False)
+
+    if resolved["bm25_pkl"].exists():
+        import pickle
+        from rank_bm25 import BM25Okapi
+
+        texts_all = updated_corpus["text"].astype(str).tolist()
+        tokenized = [re.findall(r"\w+", normalize_text(t).lower(), flags=re.UNICODE) for t in texts_all]
+        bm25_bundle = {
+            "bm25": BM25Okapi(tokenized),
+            "doc_ids": updated_corpus["doc_id"].astype(str).tolist(),
+            "doc_langs": updated_corpus["lang"].astype(str).tolist(),
+        }
+        with open(resolved["bm25_pkl"], "wb") as f:
+            pickle.dump(bm25_bundle, f)
+
+    print(
+        f"[KB] Added {len(new_rows)} curated factual passages to corpus & FAISS index "
+        f"(total={faiss_index.ntotal:,})."
+    )
+    return len(new_rows)
 
 
 # ---------------------------------------------------------------------------

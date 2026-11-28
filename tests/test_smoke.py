@@ -374,6 +374,95 @@ class TestPolyVeritySmoke(unittest.TestCase):
                 expected_top3 = np.argsort(-ref_scores[row_idx], kind="mergesort")[:3].tolist()
                 self.assertEqual(preds, expected_top3)
 
+    def test_curated_kb_dedup_and_relevance_gate(self) -> None:
+        kb_entries = config.load_curated_kb()
+        self.assertEqual(len(kb_entries), 160)
+        lang_counts = {lg: 0 for lg in config.LANGS}
+        seen_pairs: set[tuple[str, str]] = set()
+        for entry in kb_entries:
+            lang = entry["lang"]
+            text = entry["text"]
+            lang_counts[lang] += 1
+            self.assertEqual(
+                config.detect_lang(text),
+                lang,
+                f"detect_lang mismatch for {entry['kb_id']}: {text}",
+            )
+            pair = (lang, config.normalize_text(text))
+            self.assertNotIn(pair, seen_pairs, f"Duplicate KB passage: {pair}")
+            seen_pairs.add(pair)
+        self.assertEqual(lang_counts, {"en": 40, "hi": 40, "ar": 40, "ru": 40})
+
+        # Synthetic FAISS index testing textual Jaccard dedup, cross-lingual vector dedup, and 0.60 gate
+        class DummyFaissIndex:
+            def __init__(self, vecs: np.ndarray) -> None:
+                self.vecs = vecs
+
+            def reconstruct(self, idx: int) -> np.ndarray:
+                return self.vecs[idx]
+
+        corpus_ids = ["d0", "d1", "d2", "d3", "d4"]
+        doc_text_map = {
+            "d0": "Jul 1, 2020 — NASA confirms the Great Wall of China is not visible from the Moon with the naked eye.",
+            "d1": "21 de mar. de 2020 — NASA confirms the Great Wall of China is not visible from the Moon with the naked eye.",
+            "d2": "Translation of Great Wall statement in another script.",
+            "d3": "Миф о том, что Великая Китайская стена видна с Луны невооружённым глазом, опровергнут космонавтами.",
+            "d4": "Unrelated low similarity passage.",
+        }
+        doc_lang_map = {"d0": "en", "d1": "en", "d2": "ar", "d3": "ru", "d4": "en"}
+        vecs = np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.98, 0.20, 0.0],  # cosine with d0 ~ 0.98 >= 0.88 -> cross-lingual dup
+                [0.75, 0.66, 0.0],  # cosine with d0 = 0.75 < 0.88 -> kept!
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float32,
+        )
+        vecs = vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
+        dummy_idx = DummyFaissIndex(vecs)
+
+        selected, best_sc = config.select_diverse_evidences(
+            scores_1d=[0.88, 0.87, 0.85, 0.80, 0.45],
+            idxs_1d=[0, 1, 2, 3, 4],
+            corpus_ids=corpus_ids,
+            doc_text_map=doc_text_map,
+            doc_lang_map=doc_lang_map,
+            faiss_index=dummy_idx,
+            min_score=0.60,
+            top_k=3,
+        )
+        self.assertAlmostEqual(best_sc, 0.88, places=5)
+        self.assertEqual([s["doc_id"] for s in selected], ["d0", "d3"])
+
+        # Below 0.60 threshold -> empty selected list
+        low_sel, low_best = config.select_diverse_evidences(
+            scores_1d=[0.58, 0.51],
+            idxs_1d=[0, 3],
+            corpus_ids=corpus_ids,
+            doc_text_map=doc_text_map,
+            doc_lang_map=doc_lang_map,
+            faiss_index=dummy_idx,
+            min_score=0.60,
+            top_k=3,
+        )
+        self.assertEqual(low_sel, [])
+        self.assertAlmostEqual(low_best, 0.58, places=5)
+
+        # Stub engine verifies Great Wall -> Refutes and Out-of-Scope -> No Relevant Evidence Found
+        demo_mod = _load_module("05_gradio_demo.py")
+        stub = demo_mod.StubPolyVerityEngine()
+        gw = stub.fact_check("The Great Wall of China is visible from the Moon.")
+        self.assertEqual(gw["verdict"], "Refutes")
+        self.assertFalse(gw["no_relevant_evidence"])
+        self.assertGreaterEqual(len(gw["evidences"]), 1)
+
+        oos = stub.fact_check("The purple penguins of Kepler-442b won three chess championships.")
+        self.assertEqual(oos["verdict"], config.NO_EVIDENCE_LABEL)
+        self.assertTrue(oos["no_relevant_evidence"])
+        self.assertEqual(oos["evidences"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
