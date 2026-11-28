@@ -530,6 +530,99 @@ class TestPolyVeritySmoke(unittest.TestCase):
         self.assertIn("07_upgrade_pipeline_v2.py", all_src)
         self.assertIn("06_evidence_ablation.py", all_src)
 
+    def test_mnli_head_swap_nli_order_and_decisive_top5(self) -> None:
+        # 1) Verify [0, 2, 1] classifier head swap using model.config.label2id (weight + bias + config)
+        class DummyTensor:
+            def __init__(self, arr: np.ndarray) -> None:
+                self.data = arr.copy()
+
+            @property
+            def shape(self):
+                return self.data.shape
+
+        class DummyHead:
+            def __init__(self) -> None:
+                self.weight = DummyTensor(
+                    np.array(
+                        [
+                            [1.0, 2.0],  # 0: entailment
+                            [3.0, 4.0],  # 1: neutral
+                            [5.0, 6.0],  # 2: contradiction
+                        ],
+                        dtype=np.float32,
+                    )
+                )
+                self.bias = DummyTensor(np.array([0.1, 0.2, 0.3], dtype=np.float32))
+
+        dummy_model = types.SimpleNamespace(
+            config=types.SimpleNamespace(
+                label2id={"entailment": 0, "neutral": 1, "contradiction": 2},
+                id2label={0: "entailment", 1: "neutral", 2: "contradiction"},
+            ),
+            classifier=DummyHead(),
+        )
+        swapped = config.permute_mnli_head_to_polyverity(dummy_model)
+        # Expected PolyVerity order: 0=Supports (was 0), 1=Refutes (was 2), 2=NEI (was 1)
+        self.assertTrue(np.allclose(swapped.classifier.weight.data[0], [1.0, 2.0]))
+        self.assertTrue(np.allclose(swapped.classifier.weight.data[1], [5.0, 6.0]))
+        self.assertTrue(np.allclose(swapped.classifier.weight.data[2], [3.0, 4.0]))
+        self.assertTrue(np.allclose(swapped.classifier.bias.data, [0.1, 0.3, 0.2]))
+        self.assertEqual(swapped.config.id2label, config.LABEL_ID2STR)
+        self.assertEqual(swapped.config.label2id, config.LABEL_STR2ID)
+
+        # Idempotent if called a second time
+        swapped_again = config.permute_mnli_head_to_polyverity(swapped)
+        self.assertTrue(np.allclose(swapped_again.classifier.bias.data, [0.1, 0.3, 0.2]))
+
+        # 2) Verify tokenize_evidence_claim passes (evidence, claim) with truncation='only_first'
+        rec: dict[str, object] = {}
+
+        class DummyTok:
+            def __call__(self, first, second, truncation=None, max_length=None, padding=None):
+                rec["first"] = first
+                rec["second"] = second
+                rec["truncation"] = truncation
+                return {"input_ids": [[1, 2, 3]]}
+
+        config.tokenize_evidence_claim(DummyTok(), ["Claim X"], ["Evidence Y"])
+        self.assertEqual(rec["first"], ["Evidence Y"])
+        self.assertEqual(rec["second"], ["Claim X"])
+        self.assertEqual(rec["truncation"], "only_first")
+
+        # 3) Verify Decisive Top-5 rescues rank #3 gold evidence and falls back to NEI when below gamma
+        p5 = np.array(
+            [
+                # Row 0: rank 1 & 2 are NEI retrieval misses, rank 3 is strong Refutes -> should rescue Refutes (1)!
+                [
+                    [0.05, 0.05, 0.90],
+                    [0.08, 0.07, 0.85],
+                    [0.04, 0.92, 0.04],
+                    [0.10, 0.10, 0.80],
+                    [np.nan, np.nan, np.nan],
+                ],
+                # Row 1: all 5 passages are weak/NEI -> should stay Not Enough Info (2)
+                [
+                    [0.20, 0.15, 0.65],
+                    [0.18, 0.12, 0.70],
+                    [0.10, 0.22, 0.68],
+                    [0.15, 0.15, 0.70],
+                    [0.12, 0.10, 0.78],
+                ],
+            ],
+            dtype=np.float64,
+        )
+        s5 = np.array(
+            [
+                [0.82, 0.78, 0.75, 0.60, np.nan],
+                [0.80, 0.74, 0.70, 0.65, 0.60],
+            ],
+            dtype=np.float64,
+        )
+        preds, probs = config.decisive_top5_aggregation(p5, s5, gamma=0.50)
+        self.assertEqual(preds.tolist(), [1, 2])
+        self.assertEqual(probs.argmax(axis=1).tolist(), [1, 2])
+        self.assertTrue(np.allclose(probs.sum(axis=1), 1.0, atol=1e-6))
+
 
 if __name__ == "__main__":
     unittest.main()

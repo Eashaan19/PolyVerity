@@ -48,7 +48,7 @@ from transformers import (
 
 import config as _pv_config
 
-if not hasattr(_pv_config, "CrossEncoderReranker"):
+if not hasattr(_pv_config, "decisive_top5_aggregation"):
     importlib.reload(_pv_config)
 
 from config import (
@@ -62,6 +62,7 @@ from config import (
     MAX_VERIFIER_LEN,
     RERANKER_MODEL_NAME,
     SEED,
+    VERIFIER_V2_MODEL_CHOICES,
     VERIFIER_V2_MODEL_NAME,
     XFACT_TARGET_LANGS,
     CrossEncoderReranker,
@@ -69,6 +70,7 @@ from config import (
     apply_per_language_temperature,
     assert_gpu_available,
     compute_ece,
+    decisive_top5_aggregation,
     ensure_dirs,
     exists_or_build,
     fit_per_language_temperatures,
@@ -87,6 +89,7 @@ from config import (
     softmax_np,
     strip_snippet_boilerplate,
     tokenize_claim_evidence,
+    tokenize_evidence_claim,
     weighted_passage_pooling,
 )
 
@@ -260,15 +263,14 @@ def apply_blended_rerank(
 
 def tune_dense_rerank_blend(
     paths: dict[str, Path],
-    rerank_val: pd.DataFrame,
+    rerank_cal: pd.DataFrame,
 ) -> float:
-    """Grid-search dense vs cross-encoder blend weight on validation Recall@1 / MRR@5 (0 GPU cost)."""
+    """Grid-search dense vs cross-encoder blend weight on clean calibration Recall@1 / MRR@5 (0 GPU cost)."""
     xnli_gold_df = pd.read_parquet(paths["xnli_gold_doc_map"])
     xfact_gold_df = pd.read_parquet(paths["xfact_gold_doc_map"])
 
-    xnli_val_g = xnli_gold_df[xnli_gold_df["split"] == "val"]
     group_to_all_docs: dict[str, set[str]] = {}
-    for row in xnli_val_g.itertuples(index=False):
+    for row in xnli_gold_df.itertuples(index=False):
         group_to_all_docs.setdefault(str(row.group_id), set()).add(str(row.gold_doc_id))
     xf_gold_map: dict[str, set[str]] = {
         str(row.id): set(json.loads(row.gold_doc_ids))
@@ -276,7 +278,7 @@ def tune_dense_rerank_blend(
     }
 
     parsed = []
-    for rec in rerank_val.itertuples(index=False):
+    for rec in rerank_cal.itertuples(index=False):
         is_xf = str(rec.source).startswith("xfact")
         gold = xf_gold_map.get(str(rec.id), set()) if is_xf else group_to_all_docs.get(str(rec.group_id), set())
         if not gold:
@@ -454,22 +456,52 @@ def _load_optional_fever_pairs(max_per_class: int = 2000) -> pd.DataFrame:
     return pd.DataFrame(columns=cols)
 
 
+def _select_clean_cal_xnli(
+    xnli_train: pd.DataFrame,
+    xnli_val: pd.DataFrame,
+    xnli_test: pd.DataFrame,
+    xnli_per_lang: int = 15_000,
+    cal_groups_count: int = 500,
+) -> tuple[np.ndarray, pd.DataFrame]:
+    """Reserve 500 unused aligned XNLI train groups (2,000 rows) for leak-free calibration."""
+    all_en_groups = xnli_train[xnli_train["lang"] == "en"]["group_id"].astype(str).unique()
+    train_groups = all_en_groups[:xnli_per_lang]
+    cal_groups = all_en_groups[xnli_per_lang : xnli_per_lang + cal_groups_count]
+    if len(cal_groups) < 100:
+        raise ValueError(
+            f"Not enough unused XNLI train groups for clean calibration: "
+            f"total={len(all_en_groups)}, train={xnli_per_lang}, available={len(cal_groups)}"
+        )
+    train_set = set(train_groups.tolist())
+    cal_set = set(cal_groups.tolist())
+    val_set = set(xnli_val["group_id"].astype(str).unique().tolist())
+    test_set = set(xnli_test["group_id"].astype(str).unique().tolist())
+    assert len(cal_set & train_set) == 0, "Leakage: cal_clean overlaps V2 train groups!"
+    assert len(cal_set & val_set) == 0, "Leakage: cal_clean overlaps xnli_val groups!"
+    assert len(cal_set & test_set) == 0, "Leakage: cal_clean overlaps xnli_test groups!"
+
+    cal_xnli_df = xnli_train[xnli_train["group_id"].astype(str).isin(cal_set)].copy().reset_index(drop=True)
+    print(
+        f"[V2-CAL-SPLIT] Clean calibration XNLI slice: {len(cal_xnli_df):,} rows "
+        f"({len(cal_set)} unused groups, 0 overlap with train/val/test)"
+    )
+    return train_groups, cal_xnli_df
+
+
 def _build_v2_training_frames(
     paths: dict[str, Path],
-    xnli_per_lang: int = 15_000,
-    hard_neg_ratio: float = 0.20,
+    train_groups: np.ndarray,
+    cal_clean_df: pd.DataFrame,
+    blended_cal: pd.DataFrame,
+    hard_neg_ratio: float = 0.05,
     cross_script_ratio: float = 0.25,
     use_fever: bool = True,
-    alpha_dense: float = 0.50,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Assemble Stage-1 (XNLI + cross-script pairs + gold-checked hard negatives + optional FEVER), Stage-2 (clean top1 X-FACT + replay), and blended reranked Val."""
+    """Assemble Stage-1 (XNLI + cross-script pairs + 5% gold-checked hard negatives + optional FEVER), Stage-2 (clean top1 X-FACT + replay), and clean blended Val."""
     xnli_train = pd.read_parquet(paths["xnli_train"])
-    xnli_val = pd.read_parquet(paths["xnli_val"])
     xf_train = pd.read_parquet(paths["xfact_train"])
-    xf_val = pd.read_parquet(paths["xfact_val"])
 
     ret_train = pd.read_parquet(paths["retrieved_train"])
-    rerank_val = apply_blended_rerank(pd.read_parquet(paths["reranked_val"]), alpha_dense=alpha_dense)
     xnli_gold_df = pd.read_parquet(paths["xnli_gold_doc_map"])
 
     # Map every XNLI group_id -> ALL 4 parallel-language gold_doc_ids so we NEVER mislabel a translation as NEI!
@@ -487,18 +519,18 @@ def _build_v2_training_frames(
         except Exception:
             train_ret_map[str(row.id)] = []
 
-    val_top1_map: dict[str, str] = {}
-    for row in rerank_val.itertuples(index=False):
+    cal_top1_map: dict[str, str] = {}
+    for row in blended_cal.itertuples(index=False):
         try:
             txts = [t for t in json.loads(row.top5_texts) if t]
-            val_top1_map[str(row.id)] = _clean_evidence_text(txts[0]) if txts else ""
+            cal_top1_map[str(row.id)] = _clean_evidence_text(txts[0]) if txts else ""
         except Exception:
-            val_top1_map[str(row.id)] = ""
+            cal_top1_map[str(row.id)] = ""
 
-    # 1) Larger aligned XNLI slice (15k/lang = 60k rows already on Drive)
-    en_groups = xnli_train[xnli_train["lang"] == "en"]["group_id"].unique()[:xnli_per_lang]
-    xnli_sub_full = xnli_train[xnli_train["group_id"].isin(en_groups)][
-        ["group_id", "claim", "evidence", "label", "lang", "source"]
+    # 1) Larger aligned XNLI slice strictly restricted to train_groups (zero overlap with cal_clean!)
+    train_group_set = set(train_groups.tolist())
+    xnli_sub_full = xnli_train[xnli_train["group_id"].astype(str).isin(train_group_set)][
+        ["id", "group_id", "claim", "evidence", "label", "lang", "source"]
     ].copy()
     xnli_sub_full["evidence"] = xnli_sub_full["evidence"].map(_clean_evidence_text)
 
@@ -525,10 +557,10 @@ def _build_v2_training_frames(
     xnli_sub["evidence"] = swapped_evs
     print(f"[V2-DATA] Applied label-exact cross-script premise pairing to {n_cross_script:,}/{len(xnli_sub):,} XNLI rows.")
 
-    # 2) Gold-Verified Retrieval Hard Negatives (strictly excludes all 4 parallel gold docs of the claim's group!)
+    # 2) Gold-Verified Retrieval Hard Negatives (5% ratio, strictly inside train_groups, excluding all 4 gold docs!)
     hard_neg_rows: list[dict[str, Any]] = []
     eligible_ids = set(train_ret_map.keys())
-    xnli_elig = xnli_train[xnli_train["id"].astype(str).isin(eligible_ids)]
+    xnli_elig = xnli_sub_full[xnli_sub_full["id"].astype(str).isin(eligible_ids)]
     target_hn = int(len(xnli_sub) * hard_neg_ratio)
     if len(xnli_elig) > 0 and target_hn > 0:
         sample_df = xnli_elig.sample(n=min(target_hn, len(xnli_elig)), random_state=SEED)
@@ -554,7 +586,7 @@ def _build_v2_training_frames(
                     }
                 )
     hard_neg_df = pd.DataFrame(hard_neg_rows, columns=["claim", "evidence", "label", "lang", "source"])
-    print(f"[V2-DATA] Generated {len(hard_neg_df):,} gold-verified retrieval hard-negative (NEI) training pairs.")
+    print(f"[V2-DATA] Generated {len(hard_neg_df):,} gold-verified retrieval hard-negative (NEI) pairs (ratio={hard_neg_ratio:.2f}).")
 
     # 3) Optional FEVER fact-checking augmentation
     fever_df = _load_optional_fever_pairs(max_per_class=2000) if use_fever else pd.DataFrame(
@@ -583,10 +615,10 @@ def _build_v2_training_frames(
     xf_supports = xf_clean[xf_clean["label"] == 0]
     xf_balanced = pd.concat([xf_clean, xf_supports, xf_supports], ignore_index=True) if len(xf_supports) > 0 else xf_clean
 
-    # Replay XNLI (with cross-script pairs) + hard negatives + FEVER in Stage 2 (prevents catastrophic forgetting!)
+    # Replay XNLI (with cross-script pairs) + light hard negatives + FEVER in Stage 2 (prevents forgetting!)
     n_replay = min(len(xf_balanced) * 3, len(xnli_sub))
     replay_xnli = xnli_sub.sample(n=n_replay, random_state=SEED + 1)
-    replay_hn = hard_neg_df.sample(n=min(len(xf_balanced), len(hard_neg_df)), random_state=SEED + 2) if len(hard_neg_df) else hard_neg_df
+    replay_hn = hard_neg_df.sample(n=min(max(1, len(xf_balanced) // 4), len(hard_neg_df)), random_state=SEED + 2) if len(hard_neg_df) else hard_neg_df
     replay_fever = fever_df.sample(n=min(len(xf_balanced), len(fever_df)), random_state=SEED + 3) if len(fever_df) else fever_df
 
     stage2_df = (
@@ -595,20 +627,20 @@ def _build_v2_training_frames(
         .reset_index(drop=True)
     )
 
-    # 5) Blended Reranked top-1 Validation frame (matches deployment distribution!)
-    val_all = pd.concat([xnli_val, xf_val], ignore_index=True)
-    val_df = val_all[["id", "claim", "evidence", "label", "lang", "source"]].copy()
+    # 5) Clean Blended Reranked top-1 Calibration/Val frame (zero overlap with train or xnli_val!)
+    val_df = cal_clean_df[["id", "claim", "evidence", "label", "lang", "source"]].copy()
     val_df["evidence"] = [
-        val_top1_map.get(str(rid)) or _clean_evidence_text(str(orig).split(" ||| ")[0])
+        cal_top1_map.get(str(rid)) or _clean_evidence_text(str(orig).split(" ||| ")[0])
         for rid, orig in zip(val_df["id"], val_df["evidence"])
     ]
-    print(f"[V2-DATA] Stage 1 rows: {len(stage1_df):,} | Stage 2 rows: {len(stage2_df):,} | Blended Val rows: {len(val_df):,}")
+    print(f"[V2-DATA] Stage 1 rows: {len(stage1_df):,} | Stage 2 rows: {len(stage2_df):,} | Clean Val rows: {len(val_df):,}")
     return stage1_df, stage2_df, val_df
 
 
 class _V2Dataset(torch.utils.data.Dataset):
     def __init__(self, df: pd.DataFrame, tokenizer: Any) -> None:
-        self.encodings = tokenize_claim_evidence(
+        # Standard NLI premise-first pair order: (evidence, claim) with truncation='only_first'
+        self.encodings = tokenize_evidence_claim(
             tokenizer,
             df["claim"].astype(str).tolist(),
             df["evidence"].astype(str).tolist(),
@@ -773,44 +805,77 @@ def _train_stage(
 
 def train_verifier_v2(
     paths: dict[str, Path],
-    xnli_per_lang: int = 15_000,
+    train_groups: np.ndarray,
+    cal_clean_df: pd.DataFrame,
+    blended_cal: pd.DataFrame,
+    backbone_name: str = VERIFIER_V2_MODEL_NAME,
+    hard_neg_ratio: float = 0.05,
     use_fever: bool = True,
-    alpha_dense: float = 0.50,
     force: bool = False,
 ) -> None:
-    """Train Verifier V2 (2-stage curriculum from MNLI-XNLI mDeBERTa-v3) to models/mdeberta_v2_best/."""
+    """Train Verifier V2 (standard NLI (evidence, claim) order + [ent, con, neu] head swap) to models/mdeberta_v2_best/."""
     target = paths["mdeberta_v2_dir"] / "config.json"
-    if not force and target.exists() and target.stat().st_size > 0:
-        print(f"[SKIP] Found existing Verifier V2 model: {paths['mdeberta_v2_dir']}")
+    meta_path = paths["mdeberta_v2_dir"] / "v2_meta.json"
+    already_v2_fixed = False
+    if not force and target.exists() and target.stat().st_size > 0 and meta_path.exists():
+        try:
+            meta = load_json(meta_path)
+            already_v2_fixed = (
+                meta.get("nli_pair_order") == "evidence_claim"
+                and meta.get("backbone") == backbone_name
+                and abs(float(meta.get("hard_neg_ratio", -1.0)) - hard_neg_ratio) < 1e-6
+            )
+        except Exception:
+            already_v2_fixed = False
+    if already_v2_fixed:
+        print(f"[SKIP] Found up-to-date Verifier V2 model ({backbone_name}, evidence_claim): {paths['mdeberta_v2_dir']}")
         return
 
     stage1_df, stage2_df, val_df = _build_v2_training_frames(
-        paths, xnli_per_lang=xnli_per_lang, use_fever=use_fever, alpha_dense=alpha_dense
+        paths,
+        train_groups=train_groups,
+        cal_clean_df=cal_clean_df,
+        blended_cal=blended_cal,
+        hard_neg_ratio=hard_neg_ratio,
+        use_fever=use_fever,
     )
     prec = get_precision_flags()
     mode = "bf16" if prec["bf16"] else ("fp16" if prec["fp16"] else "fp32")
 
-    s1_ckpt = paths["checkpoints_v2_dir"] / "stage1"
+    s1_ckpt = paths["checkpoints_v2_dir"] / "stage1_v2"
     s1_dir = paths["models_dir"] / "mdeberta_v2_stage1"
-    s2_ckpt = paths["checkpoints_v2_dir"] / "stage2"
+    s1_meta = s1_dir / "v2_meta.json"
+    s2_ckpt = paths["checkpoints_v2_dir"] / "stage2_v2"
     s1_ckpt.mkdir(parents=True, exist_ok=True)
     s2_ckpt.mkdir(parents=True, exist_ok=True)
 
-    # Stage 1
-    if not force and (s1_dir / "config.json").exists():
-        print(f"[SKIP] Found existing Stage 1 checkpoint: {s1_dir}")
+    # Stage 1 (only reuse if built with matching evidence_claim order + backbone + hard_neg_ratio)
+    s1_ok = False
+    if not force and (s1_dir / "config.json").exists() and s1_meta.exists():
+        try:
+            m1_meta = load_json(s1_meta)
+            s1_ok = (
+                m1_meta.get("nli_pair_order") == "evidence_claim"
+                and m1_meta.get("backbone") == backbone_name
+                and abs(float(m1_meta.get("hard_neg_ratio", -1.0)) - hard_neg_ratio) < 1e-6
+            )
+        except Exception:
+            s1_ok = False
+    if s1_ok:
+        print(f"[SKIP] Found up-to-date Stage 1 checkpoint: {s1_dir}")
     else:
         try:
             m1, tok1 = _train_stage(
-                VERIFIER_V2_MODEL_NAME, stage1_df, val_df, s1_ckpt, mode, epochs=1, lr=1.2e-5, permute_mnli=True
+                backbone_name, stage1_df, val_df, s1_ckpt, mode, epochs=1, lr=1.2e-5, permute_mnli=True
             )
         except RuntimeError:
             print("[WARN] Stage 1 NaN in fp16; retrying in fp32...")
             m1, tok1 = _train_stage(
-                VERIFIER_V2_MODEL_NAME, stage1_df, val_df, s1_ckpt / "fp32", "fp32", epochs=1, lr=1.2e-5, permute_mnli=True
+                backbone_name, stage1_df, val_df, s1_ckpt / "fp32", "fp32", epochs=1, lr=1.2e-5, permute_mnli=True
             )
         m1.save_pretrained(s1_dir)
         tok1.save_pretrained(s1_dir)
+        save_json({"nli_pair_order": "evidence_claim", "backbone": backbone_name, "hard_neg_ratio": hard_neg_ratio}, s1_meta)
         free_gpu(m1, tok1)
 
     # Stage 2
@@ -832,12 +897,13 @@ def train_verifier_v2(
 
     m2.save_pretrained(paths["mdeberta_v2_dir"])
     tok2.save_pretrained(paths["mdeberta_v2_dir"])
+    save_json({"nli_pair_order": "evidence_claim", "backbone": backbone_name, "hard_neg_ratio": hard_neg_ratio}, meta_path)
     free_gpu(m2, tok2)
-    print(f"[V2-TRAIN] Saved Verifier V2 to {paths['mdeberta_v2_dir']}")
+    print(f"[V2-TRAIN] Saved Verifier V2 ({backbone_name}, evidence_claim) to {paths['mdeberta_v2_dir']}")
 
 
 # ---------------------------------------------------------------------------
-# Stage D & E: Inference, Per-Language Calibration & Iterative Progression Report
+# Stage D & E: Inference, Clean Per-Language Calibration & Decisive Top-5
 # ---------------------------------------------------------------------------
 def _predict_logits(
     model: Any,
@@ -845,13 +911,15 @@ def _predict_logits(
     claims: list[str],
     evidences: list[str],
     device: str,
+    pair_order: str = "evidence_claim",
     batch_size: int = 64,
 ) -> np.ndarray:
     model.eval()
+    tok_fn = tokenize_evidence_claim if pair_order == "evidence_claim" else tokenize_claim_evidence
     dtype = get_torch_dtype() if device == "cuda" else torch.float32
     chunks: list[np.ndarray] = []
     for s in range(0, len(claims), batch_size):
-        enc = tokenize_claim_evidence(
+        enc = tok_fn(
             tokenizer,
             claims[s : s + batch_size],
             evidences[s : s + batch_size],
@@ -870,7 +938,8 @@ def _predict_per_passage_logits(
     claims: list[str],
     ev_lists: list[list[str]],
     device: str,
-    max_k: int = 3,
+    max_k: int = 5,
+    pair_order: str = "evidence_claim",
 ) -> np.ndarray:
     """Return raw logits array of shape (N, max_k, 3) with NaN for missing passages."""
     n = len(claims)
@@ -885,6 +954,7 @@ def _predict_per_passage_logits(
             [claims[i] for i in idxs],
             [_clean_evidence_text(ev_lists[i][k]) for i in idxs],
             device=device,
+            pair_order=pair_order,
         )
         out[idxs, k, :] = k_logits
     return out
@@ -977,25 +1047,39 @@ def main(
     allow_cpu: bool = False,
     skip_train: bool = False,
     xnli_per_lang: int = 15_000,
+    hard_neg_ratio: float = 0.05,
+    model_choice: str = "mnli-xnli",
     no_fever: bool = False,
 ) -> dict[str, Path]:
     mount_drive_if_colab()
     paths = ensure_dirs()
     set_seed(SEED)
     device = assert_gpu_available(allow_cpu=allow_cpu)
+    backbone_name = VERIFIER_V2_MODEL_CHOICES.get(model_choice, model_choice)
+    print(f"[V2-CFG] Backbone={backbone_name} | NLI order=(evidence, claim) | hard_neg_ratio={hard_neg_ratio:.2f}")
 
     import faiss
     from sentence_transformers import SentenceTransformer
 
     corpus_df = pd.read_parquet(paths["corpus"])
+    xnli_train = pd.read_parquet(paths["xnli_train"])
     xnli_val = pd.read_parquet(paths["xnli_val"])
     xnli_test = pd.read_parquet(paths["xnli_test"])
     xf_val = pd.read_parquet(paths["xfact_val"])
     xf_test = pd.read_parquet(paths["xfact_test"])
     ret_test_dense = pd.read_parquet(paths["retrieved_test"])
 
-    # --- Stage A: Hybrid RRF + Cross-Encoder Reranking on Val & Test ---
-    if force or not (paths["reranked_val"].exists() and paths["reranked_test"].exists()):
+    # Clean calibration split: 2,000 unused xnli_train rows (500 groups, 0 overlap with train/val/test) + xfact_val
+    train_groups, cal_xnli_df = _select_clean_cal_xnli(
+        xnli_train, xnli_val, xnli_test, xnli_per_lang=xnli_per_lang, cal_groups_count=500
+    )
+    cal_clean_df = pd.concat([cal_xnli_df, xf_val], ignore_index=True)
+
+    # --- Stage A: Hybrid RRF + Cross-Encoder Reranking (reuses cached test/val; builds small 2k clean cal cache) ---
+    need_val = force or not paths["reranked_val"].exists()
+    need_test = force or not paths["reranked_test"].exists()
+    need_cal = force or not paths["reranked_cal_clean"].exists()
+    if need_val or need_test or need_cal:
         faiss_index = faiss.read_index(str(paths["faiss_index"]))
         corpus_ids = np.load(paths["corpus_ids"], allow_pickle=True)
         with open(paths["bm25_pkl"], "rb") as f:
@@ -1009,10 +1093,15 @@ def main(
         bge_model.max_seq_length = MAX_BGE_LEN
         reranker = CrossEncoderReranker(RERANKER_MODEL_NAME, device=device, lazy=False)
 
-        rerank_val = build_reranked_split(
-            "val", xnli_val, xf_val, corpus_df, faiss_index, corpus_ids, bm25_bundle,
-            bge_model, reranker, paths["reranked_val"], device,
+        rerank_cal = build_reranked_split(
+            "cal_clean", cal_xnli_df, xf_val, corpus_df, faiss_index, corpus_ids, bm25_bundle,
+            bge_model, reranker, paths["reranked_cal_clean"], device,
         )
+        if need_val:
+            build_reranked_split(
+                "val", xnli_val, xf_val, corpus_df, faiss_index, corpus_ids, bm25_bundle,
+                bge_model, reranker, paths["reranked_val"], device,
+            )
         rerank_test = build_reranked_split(
             "test", xnli_test, xf_test, corpus_df, faiss_index, corpus_ids, bm25_bundle,
             bge_model, reranker, paths["reranked_test"], device,
@@ -1020,12 +1109,12 @@ def main(
         reranker.unload()
         free_gpu(bge_model, faiss_index, bm25_bundle)
     else:
-        rerank_val = pd.read_parquet(paths["reranked_val"])
+        rerank_cal = pd.read_parquet(paths["reranked_cal_clean"])
         rerank_test = pd.read_parquet(paths["reranked_test"])
 
-    # Tune dense vs cross-encoder blend weight on validation (0 GPU cost, reuses cached top-5 scores)
-    alpha_dense = tune_dense_rerank_blend(paths, rerank_val)
-    blended_val = apply_blended_rerank(rerank_val, alpha_dense=alpha_dense)
+    # Tune dense vs cross-encoder blend weight on clean calibration split (0 GPU cost)
+    alpha_dense = tune_dense_rerank_blend(paths, rerank_cal)
+    blended_cal = apply_blended_rerank(rerank_cal, alpha_dense=alpha_dense)
     blended_test = apply_blended_rerank(rerank_test, alpha_dense=alpha_dense)
     evaluate_reranker_gains(paths, ret_test_dense, rerank_test, ret_test_blended=blended_test)
 
@@ -1033,155 +1122,166 @@ def main(
     if not skip_train:
         train_verifier_v2(
             paths,
-            xnli_per_lang=xnli_per_lang,
+            train_groups=train_groups,
+            cal_clean_df=cal_clean_df,
+            blended_cal=blended_cal,
+            backbone_name=backbone_name,
+            hard_neg_ratio=hard_neg_ratio,
             use_fever=not no_fever,
-            alpha_dense=alpha_dense,
             force=force,
         )
 
     # --- Stage B + D + E: Full Iterative Progression Evaluation ---
-    full_val = pd.concat([xnli_val, xf_val], ignore_index=True)
     full_test = pd.concat([xnli_test, xf_test], ignore_index=True)
 
     dense_top3_map = {str(r.id): [t for t in json.loads(r.top5_texts)[:3] if t] for r in ret_test_dense.itertuples(index=False)}
-    rerank_val_map = {str(r.id): [t for t in json.loads(r.top5_texts)[:3] if t] for r in blended_val.itertuples(index=False)}
-    rerank_val_scores_map = {str(r.id): [float(x) for x in json.loads(r.top5_blended_scores)[:3]] for r in blended_val.itertuples(index=False)}
-    rerank_test_map = {str(r.id): [t for t in json.loads(r.top5_texts)[:3] if t] for r in blended_test.itertuples(index=False)}
-    rerank_test_scores_map = {str(r.id): [float(x) for x in json.loads(r.top5_blended_scores)[:3]] for r in blended_test.itertuples(index=False)}
+    rerank_cal_map = {str(r.id): [t for t in json.loads(r.top5_texts)[:5] if t] for r in blended_cal.itertuples(index=False)}
+    rerank_cal_scores_map = {str(r.id): [float(x) for x in json.loads(r.top5_blended_scores)[:5]] for r in blended_cal.itertuples(index=False)}
+    rerank_test_map = {str(r.id): [t for t in json.loads(r.top5_texts)[:5] if t] for r in blended_test.itertuples(index=False)}
+    rerank_test_scores_map = {str(r.id): [float(x) for x in json.loads(r.top5_blended_scores)[:5]] for r in blended_test.itertuples(index=False)}
 
     test_claims = full_test["claim"].astype(str).tolist()
     test_langs = full_test["lang"].astype(str).tolist()
-    val_claims = full_val["claim"].astype(str).tolist()
-    val_langs = full_val["lang"].astype(str).tolist()
-    val_labels = full_val["label"].astype(int).to_numpy()
+    cal_claims = cal_clean_df["claim"].astype(str).tolist()
+    cal_langs = cal_clean_df["lang"].astype(str).tolist()
+    cal_labels = cal_clean_df["label"].astype(int).to_numpy()
 
     dense_ev_lists = [dense_top3_map.get(str(i), [""]) for i in full_test["id"]]
     rerank_test_ev_lists = [rerank_test_map.get(str(i), [""]) for i in full_test["id"]]
-    rerank_val_ev_lists = [rerank_val_map.get(str(i), [""]) for i in full_val["id"]]
+    rerank_cal_ev_lists = [rerank_cal_map.get(str(i), [""]) for i in cal_clean_df["id"]]
 
-    def _scores_mat(id_series: pd.Series, sc_map: dict[str, list[float]]) -> np.ndarray:
-        mat = np.full((len(id_series), 3), np.nan, dtype=np.float64)
+    def _scores_mat(id_series: pd.Series, sc_map: dict[str, list[float]], max_k: int = 5) -> np.ndarray:
+        mat = np.full((len(id_series), max_k), np.nan, dtype=np.float64)
         for idx, rid in enumerate(id_series.astype(str)):
             vals = sc_map.get(rid, [])
-            for k in range(min(3, len(vals))):
+            for k in range(min(max_k, len(vals))):
                 mat[idx, k] = vals[k]
         return mat
 
-    val_rscores = _scores_mat(full_val["id"], rerank_val_scores_map)
-    test_rscores = _scores_mat(full_test["id"], rerank_test_scores_map)
+    cal_rscores5 = _scores_mat(cal_clean_df["id"], rerank_cal_scores_map, max_k=5)
+    test_rscores5 = _scores_mat(full_test["id"], rerank_test_scores_map, max_k=5)
 
     progression_rows: list[dict[str, Any]] = []
 
-    # 1) Evaluate V1 model (baseline progression + Blended Reranker + Oracle Ceiling)
+    # 1) Evaluate V1 model (keeps V1's original (claim, evidence) order untouched!)
     v1_temp = float(load_json(paths["temperature_json"])["temperature"])
     v1_tau = float(load_json(paths["threshold_json"])["threshold"])
     v1_tok = AutoTokenizer.from_pretrained(paths["mdeberta_best_dir"])
     v1_model = AutoModelForSequenceClassification.from_pretrained(paths["mdeberta_best_dir"]).to(device)
 
-    print("[V2-EVAL] Evaluating V1 (joined3, top1, +Blended Rerank top1, Oracle Gold)...")
-    v1_j3_logits = _predict_logits(v1_model, v1_tok, test_claims, [" ||| ".join(e) for e in dense_ev_lists], device)
+    print("[V2-EVAL] Evaluating V1 (claim, evidence order untouched: joined3, top1, +Blended Rerank top1, Oracle Gold)...")
+    v1_j3_logits = _predict_logits(v1_model, v1_tok, test_claims, [" ||| ".join(e) for e in dense_ev_lists], device, pair_order="claim_evidence")
     progression_rows.append(_eval_row("1. V1 Dense joined3", softmax_np(v1_j3_logits, v1_temp), full_test, v1_tau))
 
-    v1_t1_logits = _predict_logits(v1_model, v1_tok, test_claims, [_clean_evidence_text(e[0]) for e in dense_ev_lists], device)
+    v1_t1_logits = _predict_logits(v1_model, v1_tok, test_claims, [_clean_evidence_text(e[0]) for e in dense_ev_lists], device, pair_order="claim_evidence")
     progression_rows.append(_eval_row("2. V1 Dense top1", softmax_np(v1_t1_logits, v1_temp), full_test, v1_tau))
 
-    v1_val_rr_logits = _predict_logits(v1_model, v1_tok, val_claims, [_clean_evidence_text(e[0]) for e in rerank_val_ev_lists], device)
-    v1_val_rr_probs = softmax_np(v1_val_rr_logits, v1_temp)
+    v1_cal_rr_logits = _predict_logits(v1_model, v1_tok, cal_claims, [_clean_evidence_text(e[0]) for e in rerank_cal_ev_lists], device, pair_order="claim_evidence")
+    v1_cal_rr_probs = softmax_np(v1_cal_rr_logits, v1_temp)
 
-    v1_rr_logits = _predict_logits(v1_model, v1_tok, test_claims, [_clean_evidence_text(e[0]) for e in rerank_test_ev_lists], device)
+    v1_rr_logits = _predict_logits(v1_model, v1_tok, test_claims, [_clean_evidence_text(e[0]) for e in rerank_test_ev_lists], device, pair_order="claim_evidence")
     v1_rr_probs = softmax_np(v1_rr_logits, v1_temp)
     progression_rows.append(_eval_row("3. V1 + Blended Rerank top1", v1_rr_probs, full_test, v1_tau))
 
     gold_evs = [_clean_evidence_text(str(e).split(" ||| ")[0]) for e in full_test["evidence"]]
-    v1_oracle_logits = _predict_logits(v1_model, v1_tok, test_claims, gold_evs, device)
+    v1_oracle_logits = _predict_logits(v1_model, v1_tok, test_claims, gold_evs, device, pair_order="claim_evidence")
     progression_rows.append(_eval_row("Diag: V1 Oracle Gold", softmax_np(v1_oracle_logits, v1_temp), full_test, v1_tau))
     free_gpu(v1_model, v1_tok)
 
-    # 1b) Off-the-shelf MNLI-XNLI Zero-Shot Diagnostic (proves our 2-stage fine-tuning adds real gains!)
-    print(f"[V2-EVAL] Evaluating zero-shot {VERIFIER_V2_MODEL_NAME} (head-permuted, before V2 fine-tuning)...")
-    zs_tok = AutoTokenizer.from_pretrained(VERIFIER_V2_MODEL_NAME)
+    # 1b) Off-the-shelf NLI Zero-Shot Diagnostic with FIXED (evidence, claim) order + [ent, con, neu] head swap
+    print(f"[V2-EVAL] Evaluating zero-shot {backbone_name} ((evidence, claim) order + head swap)...")
+    zs_tok = AutoTokenizer.from_pretrained(backbone_name)
     zs_model = permute_mnli_head_to_polyverity(
-        AutoModelForSequenceClassification.from_pretrained(VERIFIER_V2_MODEL_NAME)
+        AutoModelForSequenceClassification.from_pretrained(backbone_name)
     ).to(device)
-    zs_val_logits = _predict_logits(zs_model, zs_tok, val_claims, [_clean_evidence_text(e[0]) for e in rerank_val_ev_lists], device)
-    zs_temps = fit_per_language_temperatures(zs_val_logits, val_labels, val_langs)
-    zs_val_probs = apply_per_language_temperature(zs_val_logits, val_langs, zs_temps)
-    zs_thresh = select_abstention_threshold(zs_val_probs, val_labels, target_precision=ABSTENTION_TARGET_PRECISION)
-    zs_test_logits = _predict_logits(zs_model, zs_tok, test_claims, [_clean_evidence_text(e[0]) for e in rerank_test_ev_lists], device)
+    zs_cal_logits = _predict_logits(zs_model, zs_tok, cal_claims, [_clean_evidence_text(e[0]) for e in rerank_cal_ev_lists], device, pair_order="evidence_claim")
+    zs_temps = fit_per_language_temperatures(zs_cal_logits, cal_labels, cal_langs)
+    zs_cal_probs = apply_per_language_temperature(zs_cal_logits, cal_langs, zs_temps)
+    zs_thresh = select_abstention_threshold(zs_cal_probs, cal_labels, target_precision=ABSTENTION_TARGET_PRECISION)
+    zs_test_logits = _predict_logits(zs_model, zs_tok, test_claims, [_clean_evidence_text(e[0]) for e in rerank_test_ev_lists], device, pair_order="evidence_claim")
     zs_test_probs = apply_per_language_temperature(zs_test_logits, test_langs, zs_temps)
-    progression_rows.append(_eval_row("Diag: MNLI-XNLI Zero-Shot", zs_test_probs, full_test, zs_thresh["threshold"]))
+    progression_rows.append(_eval_row("Diag: Zero-Shot NLI", zs_test_probs, full_test, zs_thresh["threshold"]))
     free_gpu(zs_model, zs_tok)
 
-    # 2) Evaluate & Calibrate Verifier V2 (if trained)
+    # 2) Evaluate & Calibrate Verifier V2 on Clean Calibration Split (Top-5 passages + Decisive Top-5!)
     if (paths["mdeberta_v2_dir"] / "config.json").exists():
         v2_tok = AutoTokenizer.from_pretrained(paths["mdeberta_v2_dir"])
         v2_model = AutoModelForSequenceClassification.from_pretrained(paths["mdeberta_v2_dir"]).to(device)
 
-        print("[V2-EVAL] Running Verifier V2 on blended reranked Validation (per-language LBFGS calibration)...")
-        val_v2_per = _predict_per_passage_logits(v2_model, v2_tok, val_claims, rerank_val_ev_lists, device, max_k=3)
-        val_top1_logits = val_v2_per[:, 0, :]
+        print("[V2-EVAL] Scoring Top-5 passages on clean calibration split (per-language LBFGS T + Decisive Top-5 gamma)...")
+        cal_v2_per5 = _predict_per_passage_logits(v2_model, v2_tok, cal_claims, rerank_cal_ev_lists, device, max_k=5, pair_order="evidence_claim")
+        cal_top1_logits = cal_v2_per5[:, 0, :]
 
-        # Per-language temperature scaling on validation top1 logits
-        temps_top1 = fit_per_language_temperatures(val_top1_logits, val_labels, val_langs)
-        val_top1_probs = apply_per_language_temperature(val_top1_logits, val_langs, temps_top1)
-        thresh_top1 = select_abstention_threshold(val_top1_probs, val_labels, target_precision=ABSTENTION_TARGET_PRECISION)
+        # Per-language temperature scaling on clean calibration top-1 logits
+        temps_top1 = fit_per_language_temperatures(cal_top1_logits, cal_labels, cal_langs)
+        cal_top1_probs = apply_per_language_temperature(cal_top1_logits, cal_langs, temps_top1)
+        thresh_top1 = select_abstention_threshold(cal_top1_probs, cal_labels, target_precision=ABSTENTION_TARGET_PRECISION)
 
-        # Calibrated per-passage probs for weighted_top3 & recalibrated best3
-        val_per_probs = np.full_like(val_v2_per, np.nan, dtype=np.float64)
-        for k in range(3):
-            valid_k = ~np.isnan(val_v2_per[:, k, 0])
+        # Calibrated per-passage probs across all Top-5 passages
+        cal_per5_probs = np.full_like(cal_v2_per5, np.nan, dtype=np.float64)
+        for k in range(5):
+            valid_k = ~np.isnan(cal_v2_per5[:, k, 0])
             if valid_k.any():
-                val_per_probs[valid_k, k, :] = apply_per_language_temperature(
-                    val_v2_per[valid_k, k, :],
-                    [val_langs[i] for i in np.where(valid_k)[0]],
+                cal_per5_probs[valid_k, k, :] = apply_per_language_temperature(
+                    cal_v2_per5[valid_k, k, :],
+                    [cal_langs[i] for i in np.where(valid_k)[0]],
                     temps_top1,
                 )
-        val_w3_probs = weighted_passage_pooling(val_per_probs, val_rscores, alpha=4.0)
-        thresh_w3 = select_abstention_threshold(val_w3_probs, val_labels, target_precision=ABSTENTION_TARGET_PRECISION)
 
-        # Recalibrate best3 by picking most confident passage logits on val and fitting per-language T on those logits
-        val_max_conf_idx = np.nanargmax(np.nanmax(val_per_probs, axis=2), axis=1)
-        val_best3_logits = val_v2_per[np.arange(len(full_val)), val_max_conf_idx]
-        temps_best3 = fit_per_language_temperatures(val_best3_logits, val_labels, val_langs)
-        val_best3_probs = apply_per_language_temperature(val_best3_logits, val_langs, temps_best3)
-        thresh_best3 = select_abstention_threshold(val_best3_probs, val_labels, target_precision=ABSTENTION_TARGET_PRECISION)
+        # Mode A: weighted_top3
+        cal_w3_probs = weighted_passage_pooling(cal_per5_probs[:, :3, :], cal_rscores5[:, :3], alpha=4.0)
+        thresh_w3 = select_abstention_threshold(cal_w3_probs, cal_labels, target_precision=ABSTENTION_TARGET_PRECISION)
 
-        # Select best calibrated deployment mode on validation (highest Macro-F1 among modes with ECE <= 0.11)
-        val_candidates = []
-        for mode_name, vp, t_info, t_dict in [
-            ("top1", val_top1_probs, thresh_top1, temps_top1),
-            ("weighted_top3", val_w3_probs, thresh_w3, temps_top1),
-            ("best3_recal", val_best3_probs, thresh_best3, temps_best3),
+        # Mode B: Simple "Decisive Top-5" rule — tune single scalar gamma on clean calibration split!
+        best_gamma, best_d5_f1 = 0.50, -1.0
+        for g in (0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75):
+            g_preds, _ = decisive_top5_aggregation(cal_per5_probs, cal_rscores5, gamma=g)
+            g_f1 = float(f1_score(cal_labels, g_preds, average="macro", zero_division=0))
+            if g_f1 > best_d5_f1:
+                best_d5_f1 = g_f1
+                best_gamma = g
+        _, cal_d5_probs = decisive_top5_aggregation(cal_per5_probs, cal_rscores5, gamma=best_gamma)
+        thresh_d5 = select_abstention_threshold(cal_d5_probs, cal_labels, target_precision=ABSTENTION_TARGET_PRECISION)
+        print(f"[V2-DECISIVE5] Tuned gamma={best_gamma:.2f} on clean calibration split (Cal Macro-F1={best_d5_f1:.4f})")
+
+        # Select best calibrated deployment mode on clean calibration split (highest Macro-F1 with ECE <= 0.11)
+        cal_candidates = []
+        for mode_name, vp, t_info in [
+            ("top1", cal_top1_probs, thresh_top1),
+            ("weighted_top3", cal_w3_probs, thresh_w3),
+            ("decisive_top5", cal_d5_probs, thresh_d5),
         ]:
-            v_f1 = float(f1_score(val_labels, vp.argmax(1), average="macro", zero_division=0))
-            v_ece, _ = compute_ece(vp, val_labels, n_bins=ECE_NUM_BINS)
-            val_candidates.append((mode_name, v_f1, v_ece, t_info, t_dict))
+            v_f1 = float(f1_score(cal_labels, vp.argmax(1), average="macro", zero_division=0))
+            v_ece, _ = compute_ece(vp, cal_labels, n_bins=ECE_NUM_BINS)
+            cal_candidates.append((mode_name, v_f1, v_ece, t_info))
 
-        cal_ok = [c for c in val_candidates if c[2] <= 0.11] or val_candidates
-        best_mode_name, best_vf1, best_vece, best_tinfo, best_tdict = sorted(cal_ok, key=lambda x: -x[1])[0]
+        cal_ok = [c for c in cal_candidates if c[2] <= 0.11] or cal_candidates
+        best_mode_name, best_vf1, best_vece, best_tinfo = sorted(cal_ok, key=lambda x: -x[1])[0]
 
-        # Tune V1 + V2 calibrated ensemble weight on validation (ablation upper bound)
-        val_best_v2_probs = {"top1": val_top1_probs, "weighted_top3": val_w3_probs, "best3_recal": val_best3_probs}[best_mode_name]
+        # Tune V1 + V2 calibrated ensemble weight on clean calibration split (V1 uses claim_evidence, V2 uses evidence_claim)
+        cal_best_v2_probs = {"top1": cal_top1_probs, "weighted_top3": cal_w3_probs, "decisive_top5": cal_d5_probs}[best_mode_name]
         best_w_v2, best_ens_vf1 = 0.80, -1.0
-        for w_v2 in (0.60, 0.70, 0.75, 0.80, 0.85, 0.90):
-            ens_vp = w_v2 * val_best_v2_probs + (1.0 - w_v2) * v1_val_rr_probs
-            f1_e = float(f1_score(val_labels, ens_vp.argmax(1), average="macro", zero_division=0))
+        for w_v2 in (0.60, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95):
+            ens_vp = w_v2 * cal_best_v2_probs + (1.0 - w_v2) * v1_cal_rr_probs
+            f1_e = float(f1_score(cal_labels, ens_vp.argmax(1), average="macro", zero_division=0))
             if f1_e > best_ens_vf1:
                 best_ens_vf1 = f1_e
                 best_w_v2 = w_v2
-        val_ens_probs = best_w_v2 * val_best_v2_probs + (1.0 - best_w_v2) * v1_val_rr_probs
-        thresh_ens = select_abstention_threshold(val_ens_probs, val_labels, target_precision=ABSTENTION_TARGET_PRECISION)
+        cal_ens_probs = best_w_v2 * cal_best_v2_probs + (1.0 - best_w_v2) * v1_cal_rr_probs
+        thresh_ens = select_abstention_threshold(cal_ens_probs, cal_labels, target_precision=ABSTENTION_TARGET_PRECISION)
 
         save_json(
             {
                 "selected_mode": best_mode_name,
+                "nli_pair_order": "evidence_claim",
+                "backbone": backbone_name,
+                "decisive_gamma": float(best_gamma),
                 "rerank_dense_weight": float(alpha_dense),
-                "temperature": float(best_tdict["global"]),
-                "per_lang_temperatures": best_tdict,
+                "temperature": float(temps_top1["global"]),
+                "per_lang_temperatures": temps_top1,
                 "top1_temperatures": temps_top1,
-                "best3_temperatures": temps_best3,
-                "val_macro_f1": best_vf1,
-                "val_ece": best_vece,
+                "cal_macro_f1": best_vf1,
+                "cal_ece": best_vece,
                 "ensemble_v2_weight": float(best_w_v2),
             },
             paths["temperature_v2_json"],
@@ -1191,49 +1291,46 @@ def main(
             paths["threshold_v2_json"],
         )
         print(
-            f"[V2-CAL] Selected mode={best_mode_name} | alpha_dense={alpha_dense:.2f} | "
-            f"Val Macro-F1={best_vf1:.4f} | Val ECE={best_vece:.4f} | Temps={best_tdict}"
+            f"[V2-CAL] Selected mode={best_mode_name} | gamma={best_gamma:.2f} | alpha_dense={alpha_dense:.2f} | "
+            f"Cal Macro-F1={best_vf1:.4f} | Cal ECE={best_vece:.4f} | Temps={temps_top1}"
         )
 
-        # Run Verifier V2 on untouched Test set (Dense top1 + Blended Reranked top1/weighted3/best3 + Ensemble + Oracle)
-        print("[V2-EVAL] Running Verifier V2 on untouched Test set (21,347 rows)...")
-        test_v2_dense_logits = _predict_logits(v2_model, v2_tok, test_claims, [_clean_evidence_text(e[0]) for e in dense_ev_lists], device)
+        # Run Verifier V2 on untouched Test set (Dense top1 + Top-5 blended passages -> top1 / weighted3 / decisive_top5 + Ensemble + Oracle)
+        print("[V2-EVAL] Scoring Top-5 passages on untouched Test set (21,347 rows)...")
+        test_v2_dense_logits = _predict_logits(v2_model, v2_tok, test_claims, [_clean_evidence_text(e[0]) for e in dense_ev_lists], device, pair_order="evidence_claim")
         test_v2_dense_cal = apply_per_language_temperature(test_v2_dense_logits, test_langs, temps_top1)
 
-        test_v2_per = _predict_per_passage_logits(v2_model, v2_tok, test_claims, rerank_test_ev_lists, device, max_k=3)
-        test_top1_logits = test_v2_per[:, 0, :]
+        test_v2_per5 = _predict_per_passage_logits(v2_model, v2_tok, test_claims, rerank_test_ev_lists, device, max_k=5, pair_order="evidence_claim")
+        test_top1_logits = test_v2_per5[:, 0, :]
         test_top1_uncal = softmax_np(test_top1_logits, 1.0)
         test_top1_cal = apply_per_language_temperature(test_top1_logits, test_langs, temps_top1)
 
-        test_per_probs = np.full_like(test_v2_per, np.nan, dtype=np.float64)
-        for k in range(3):
-            valid_k = ~np.isnan(test_v2_per[:, k, 0])
+        test_per5_probs = np.full_like(test_v2_per5, np.nan, dtype=np.float64)
+        for k in range(5):
+            valid_k = ~np.isnan(test_v2_per5[:, k, 0])
             if valid_k.any():
-                test_per_probs[valid_k, k, :] = apply_per_language_temperature(
-                    test_v2_per[valid_k, k, :],
+                test_per5_probs[valid_k, k, :] = apply_per_language_temperature(
+                    test_v2_per5[valid_k, k, :],
                     [test_langs[i] for i in np.where(valid_k)[0]],
                     temps_top1,
                 )
-        test_w3_cal = weighted_passage_pooling(test_per_probs, test_rscores, alpha=4.0)
-
-        test_max_conf_idx = np.nanargmax(np.nanmax(test_per_probs, axis=2), axis=1)
-        test_best3_logits = test_v2_per[np.arange(len(full_test)), test_max_conf_idx]
-        test_best3_cal = apply_per_language_temperature(test_best3_logits, test_langs, temps_best3)
+        test_w3_cal = weighted_passage_pooling(test_per5_probs[:, :3, :], test_rscores5[:, :3], alpha=4.0)
+        _, test_d5_cal = decisive_top5_aggregation(test_per5_probs, test_rscores5, gamma=best_gamma)
 
         best_test_probs = {
             "top1": test_top1_cal,
             "weighted_top3": test_w3_cal,
-            "best3_recal": test_best3_cal,
+            "decisive_top5": test_d5_cal,
         }[best_mode_name]
         test_ens_cal = best_w_v2 * best_test_probs + (1.0 - best_w_v2) * v1_rr_probs
 
-        v2_oracle_logits = _predict_logits(v2_model, v2_tok, test_claims, gold_evs, device)
+        v2_oracle_logits = _predict_logits(v2_model, v2_tok, test_claims, gold_evs, device, pair_order="evidence_claim")
         v2_oracle_cal = apply_per_language_temperature(v2_oracle_logits, test_langs, temps_top1)
 
         progression_rows.append(_eval_row("4. V2 Dense top1", test_v2_dense_cal, full_test, thresh_top1["threshold"]))
-        progression_rows.append(_eval_row("5. V2 + Blended Rerank top1", test_top1_cal, full_test, thresh_top1["threshold"]))
-        progression_rows.append(_eval_row("6. V2 + Blended Rerank weighted3", test_w3_cal, full_test, thresh_w3["threshold"]))
-        progression_rows.append(_eval_row("7. V2 + Blended Rerank best3_recal", test_best3_cal, full_test, thresh_best3["threshold"]))
+        progression_rows.append(_eval_row("5. V2 + Blended top1", test_top1_cal, full_test, thresh_top1["threshold"]))
+        progression_rows.append(_eval_row("6. V2 + Blended weighted3", test_w3_cal, full_test, thresh_w3["threshold"]))
+        progression_rows.append(_eval_row(f"7. V2 + Blended decisive_top5 (g={best_gamma:.2f})", test_d5_cal, full_test, thresh_d5["threshold"]))
         progression_rows.append(_eval_row(f"8. Calibrated V1+V2 Ensemble ({best_w_v2:.2f})", test_ens_cal, full_test, thresh_ens["threshold"]))
         progression_rows.append(_eval_row("Diag: V2 Oracle Gold", v2_oracle_cal, full_test, thresh_top1["threshold"]))
 
@@ -1246,7 +1343,7 @@ def main(
             ece_rows.append({"scope": scope_lbl, "ece_before": eb, "ece_after": ea, "temperature": temps_top1.get(scope_lbl, temps_top1["global"])})
         pd.DataFrame(ece_rows).to_csv(paths["results_dir"] / "v2_ece_per_lang.csv", index=False)
 
-        # Per-class metrics for selected V2 mode
+        # Per-class metrics for selected V2 mode + print XNLI & X-FACT summary directly!
         ds_tags = np.where(full_test["source"].str.startswith("xfact"), "X-FACT", "XNLI")
         pc_rows = []
         for ds_name in ("XNLI", "X-FACT"):
@@ -1264,7 +1361,10 @@ def main(
                         {"mode": f"v2_{best_mode_name}", "dataset": ds_name, "lang": lg, "class": LABEL_ID2STR[c],
                          "precision": float(p[c]), "recall": float(r[c]), "f1": float(f[c]), "support": int(s[c])}
                     )
-        pd.DataFrame(pc_rows).to_csv(paths["results_dir"] / "v2_per_class_metrics.csv", index=False)
+        pc_df = pd.DataFrame(pc_rows)
+        pc_df.to_csv(paths["results_dir"] / "v2_per_class_metrics.csv", index=False)
+        print(f"\n================ V2 PER-CLASS PRECISION / RECALL / F1 ({best_mode_name}, ALL langs) ================")
+        print(pc_df[pc_df["lang"] == "ALL"].round(4).to_string(index=False))
         free_gpu(v2_model, v2_tok)
 
     prog_df = pd.DataFrame(progression_rows)
@@ -1279,11 +1379,18 @@ def main(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="PolyVerity Step 07: Full V2 Accuracy Upgrade & Ablation")
+    parser = argparse.ArgumentParser(description="PolyVerity Step 07: Clean V2 Accuracy Upgrade & Ablation")
     parser.add_argument("--force", action="store_true", help="Rebuild reranked caches and retrain V2 even if present")
     parser.add_argument("--allow-cpu", action="store_true", help="Allow CPU fallback for debugging")
-    parser.add_argument("--skip-train", action="store_true", help="Run reranker + V1/Oracle diagnostics without training V2")
+    parser.add_argument("--skip-train", action="store_true", help="Run reranker + Zero-Shot/V1 diagnostics without training V2")
     parser.add_argument("--xnli-per-lang", type=int, default=15_000, help="XNLI rows per language for Stage 1 (default: 15000)")
+    parser.add_argument("--hard-neg-ratio", type=float, default=0.05, help="Retrieval hard-negative NEI ratio (default: 0.05)")
+    parser.add_argument(
+        "--model",
+        type=str,
+        default="mnli-xnli",
+        help="V2 pretrained NLI backbone: 'mnli-xnli' (default), '2mil7', or any HF repo ID",
+    )
     parser.add_argument("--no-fever", action="store_true", help="Skip optional FEVER Hugging Face download")
     args = parser.parse_args()
     main(
@@ -1291,5 +1398,7 @@ if __name__ == "__main__":
         allow_cpu=args.allow_cpu,
         skip_train=args.skip_train,
         xnli_per_lang=args.xnli_per_lang,
+        hard_neg_ratio=args.hard_neg_ratio,
+        model_choice=args.model,
         no_fever=args.no_fever,
     )

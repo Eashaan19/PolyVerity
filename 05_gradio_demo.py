@@ -17,7 +17,7 @@ import pandas as pd
 
 import config as _pv_config
 
-if not hasattr(_pv_config, "CrossEncoderReranker"):
+if not hasattr(_pv_config, "decisive_top5_aggregation"):
     importlib.reload(_pv_config)
 
 from config import (
@@ -37,6 +37,7 @@ from config import (
     NLLBTranslator,
     apply_abstention,
     apply_per_language_temperature,
+    decisive_top5_aggregation,
     detect_lang,
     ensure_dirs,
     get_torch_dtype,
@@ -51,6 +52,7 @@ from config import (
     sync_curated_kb_index,
     token_jaccard,
     tokenize_claim_evidence,
+    tokenize_evidence_claim,
     weighted_passage_pooling,
 )
 
@@ -555,6 +557,10 @@ class LivePolyVerityEngine:
         temp_payload = load_json(temp_path)
         self.temperature = float(temp_payload["temperature"])
         self.selected_mode = str(temp_payload.get("selected_mode", "top1"))
+        self.nli_pair_order = str(
+            temp_payload.get("nli_pair_order", "evidence_claim" if has_v2 else "claim_evidence")
+        )
+        self.decisive_gamma = float(temp_payload.get("decisive_gamma", 0.50))
         self.rerank_dense_weight = float(temp_payload.get("rerank_dense_weight", 0.50))
         self.top1_temps: dict[str, float] = temp_payload.get(
             "top1_temperatures",
@@ -614,7 +620,8 @@ class LivePolyVerityEngine:
         import torch
 
         cleaned = [_clean_snippet(e) or str(e) for e in evidences]
-        enc = tokenize_claim_evidence(
+        tok_fn = tokenize_evidence_claim if self.nli_pair_order == "evidence_claim" else tokenize_claim_evidence
+        enc = tok_fn(
             self.verifier_tok,
             [claim] * len(cleaned),
             cleaned,
@@ -627,12 +634,17 @@ class LivePolyVerityEngine:
 
     def _run_verifier(self, claim: str, evidences: list[str], lang: str, rerank_scores: list[float]) -> np.ndarray:
         logits = self._run_verifier_logits(claim, evidences)
-        if self.selected_mode == "weighted_top3" and len(evidences) > 1:
+        if self.selected_mode == "decisive_top5" and len(evidences) >= 1:
             per_probs = apply_per_language_temperature(logits, [lang] * len(evidences), self.top1_temps)
             r_arr = np.asarray(rerank_scores[: len(evidences)], dtype=np.float64)[None, :]
+            _, probs = decisive_top5_aggregation(per_probs[None, :, :], r_arr, gamma=self.decisive_gamma)
+            return probs[0]
+        if self.selected_mode == "weighted_top3" and len(evidences) > 1:
+            per_probs = apply_per_language_temperature(logits[:3], [lang] * min(3, len(evidences)), self.top1_temps)
+            r_arr = np.asarray(rerank_scores[: min(3, len(evidences))], dtype=np.float64)[None, :]
             return weighted_passage_pooling(per_probs[None, :, :], r_arr, alpha=4.0)[0]
         if self.selected_mode == "best3_recal" and len(evidences) > 1:
-            per_probs = apply_per_language_temperature(logits, [lang] * len(evidences), self.top1_temps)
+            per_probs = apply_per_language_temperature(logits[:3], [lang] * min(3, len(evidences)), self.top1_temps)
             best_idx = int(np.argmax(per_probs.max(axis=1)))
             return apply_per_language_temperature(logits[best_idx : best_idx + 1], [lang], self.best3_temps)[0]
         return apply_per_language_temperature(logits[0:1], [lang], self.top1_temps)[0]
@@ -806,24 +818,27 @@ class LivePolyVerityEngine:
             idx_c = int(cand.get("index", self.doc_id_to_idx.get(str(cand["doc_id"]), -1)))
             d_sc = float(dense_lookup.get(idx_c, best_dense_score))
             r_sc = rerank_map.get(idx_c)
+            w_d = self.rerank_dense_weight
+            blended_sc = float(w_d * d_sc + (1.0 - w_d) * r_sc) if r_sc is not None else d_sc
             disp_sc = float(min(1.0, max(d_sc, r_sc if r_sc is not None else d_sc)))
-            loc_txt = txt if ev_lang == lang else self.nllb.translate(txt, src_lang=ev_lang, tgt_lang=lang)
-            if any(token_jaccard(loc_txt, prev["localized_text"]) >= 0.75 for prev in evidences):
-                continue
-            ev_item: dict[str, Any] = {
-                "doc_id": cand["doc_id"],
-                "lang": ev_lang,
-                "score": disp_sc,
-                "dense_score": d_sc,
-                "text": txt,
-                "localized_text": loc_txt,
-            }
-            if r_sc is not None:
-                ev_item["rerank_score"] = float(r_sc)
-            evidences.append(ev_item)
             top_texts.append(txt)
-            top_rscores.append(float(r_sc if r_sc is not None else d_sc))
-            if len(evidences) >= 3:
+            top_rscores.append(blended_sc)
+            if len(evidences) < 3:
+                loc_txt = txt if ev_lang == lang else self.nllb.translate(txt, src_lang=ev_lang, tgt_lang=lang)
+                if any(token_jaccard(loc_txt, prev["localized_text"]) >= 0.75 for prev in evidences):
+                    continue
+                ev_item: dict[str, Any] = {
+                    "doc_id": cand["doc_id"],
+                    "lang": ev_lang,
+                    "score": disp_sc,
+                    "dense_score": d_sc,
+                    "text": txt,
+                    "localized_text": loc_txt,
+                }
+                if r_sc is not None:
+                    ev_item["rerank_score"] = float(r_sc)
+                evidences.append(ev_item)
+            if len(top_texts) >= 5:
                 break
 
         if not evidences:

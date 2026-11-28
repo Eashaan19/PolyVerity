@@ -91,6 +91,11 @@ BGE_MODEL_NAME = "BAAI/bge-m3"
 RERANKER_MODEL_NAME = "BAAI/bge-reranker-v2-m3"
 VERIFIER_MODEL_NAME = "microsoft/mdeberta-v3-base"
 VERIFIER_V2_MODEL_NAME = "MoritzLaurer/mDeBERTa-v3-base-mnli-xnli"
+VERIFIER_V2_ALT_MODEL_NAME = "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
+VERIFIER_V2_MODEL_CHOICES: dict[str, str] = {
+    "mnli-xnli": VERIFIER_V2_MODEL_NAME,
+    "2mil7": VERIFIER_V2_ALT_MODEL_NAME,
+}
 FALLBACK_VERIFIER_MODEL_NAME = "xlm-roberta-base"
 NLLB_MODEL_NAME = "facebook/nllb-200-distilled-600M"
 
@@ -203,6 +208,7 @@ def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
         "retrieved_test": retrieved_dir / "test_top5.parquet",
         "reranked_val": retrieved_dir / "val_reranked_top5.parquet",
         "reranked_test": retrieved_dir / "test_reranked_top5.parquet",
+        "reranked_cal_clean": retrieved_dir / "cal_clean_reranked_top5.parquet",
         "temperature_json": models_dir / "temperature.json",
         "threshold_json": models_dir / "threshold.json",
         "temperature_v2_json": models_dir / "temperature_v2.json",
@@ -505,6 +511,34 @@ def tokenize_claim_evidence(
         return tokenizer(claims_list, evid_list, truncation="longest_first", **kwargs)
 
 
+def tokenize_evidence_claim(
+    tokenizer: Any,
+    claims: Sequence[str],
+    evidences: Sequence[str],
+    max_length: int = MAX_VERIFIER_LEN,
+    padding: bool | str = False,
+    return_tensors: str | None = None,
+) -> Any:
+    """Standard NLI premise-first pair order for V2: (evidence, claim) with truncation='only_first'.
+
+    Truncates long evidence first so the claim (hypothesis) is preserved intact, matching the
+    pretraining convention of MoritzLaurer/mDeBERTa-v3-base-mnli-xnli and 2mil7.
+    """
+    claims_list = [normalize_text(c) for c in claims]
+    evid_list = [normalize_text(e) for e in evidences]
+    kwargs: dict[str, Any] = {
+        "max_length": max_length,
+        "padding": padding,
+    }
+    if return_tensors is not None:
+        kwargs["return_tensors"] = return_tensors
+
+    try:
+        return tokenizer(evid_list, claims_list, truncation="only_first", **kwargs)
+    except Exception:
+        return tokenizer(evid_list, claims_list, truncation="longest_first", **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Calibration (Temperature Scaling, 15-Bin ECE) & Abstention Math
 # ---------------------------------------------------------------------------
@@ -752,26 +786,102 @@ def weighted_passage_pooling(
     return np.where(row_sums > 0, pooled / np.where(row_sums > 0, row_sums, 1.0), 1.0 / 3.0)
 
 
-def permute_mnli_head_to_polyverity(model: Any) -> Any:
-    """Align MNLI/XNLI [entailment, neutral, contradiction] classifier head to PolyVerity [Supports, Refutes, NEI]."""
-    import torch
+def decisive_top5_aggregation(
+    passage_probs: np.ndarray,
+    passage_scores: np.ndarray,
+    gamma: float = 0.50,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Simple, viva-friendly Decisive Top-5 aggregation rule (no ML meta-model).
 
-    id2label = getattr(model.config, "id2label", None) or {}
-    norm_map = {int(k): str(v).strip().lower() for k, v in id2label.items()}
-    if (
-        len(norm_map) == 3
-        and "entail" in norm_map.get(0, "")
-        and "neutral" in norm_map.get(1, "")
-        and "contradict" in norm_map.get(2, "")
-    ):
-        perm = [0, 2, 1]
-        head = getattr(model, "classifier", None)
-        if head is not None and hasattr(head, "weight") and head.weight.shape[0] == 3:
-            with torch.no_grad():
-                head.weight.copy_(head.weight[perm].clone())
+    For each claim with up to K calibrated passage probability vectors [Supports, Refutes, NEI]
+    and retrieval/blended weights w_k in [0, 1]:
+      - Compute weighted stance scores: sup_k = w_k * P_k(Supports), ref_k = w_k * P_k(Refutes).
+      - Find best_sup = max_k sup_k and best_ref = max_k ref_k.
+      - If max(best_sup, best_ref) >= gamma, predict the winning stance (Supports=0 or Refutes=1);
+        otherwise predict Not Enough Info (2).
+
+    Returns (preds, probs) where probs has shape (N, 3) and probs.argmax(axis=1) == preds.
+    """
+    probs_arr = np.asarray(passage_probs, dtype=np.float64)
+    scores_arr = np.asarray(passage_scores, dtype=np.float64)
+    n = probs_arr.shape[0]
+    out_preds = np.full(n, 2, dtype=np.int64)
+    out_probs = np.zeros((n, 3), dtype=np.float64)
+    out_probs[:, 2] = 1.0
+
+    for i in range(n):
+        valid = (~np.isnan(probs_arr[i]).any(axis=-1)) & np.isfinite(scores_arr[i])
+        if not np.any(valid):
+            continue
+        p_v = probs_arr[i, valid]
+        w_v = np.clip(scores_arr[i, valid], 0.05, 1.0)
+
+        sup_sc = w_v * p_v[:, 0]
+        ref_sc = w_v * p_v[:, 1]
+        k_sup = int(np.argmax(sup_sc))
+        k_ref = int(np.argmax(ref_sc))
+        best_sup = float(sup_sc[k_sup])
+        best_ref = float(ref_sc[k_ref])
+        winner_sc = max(best_sup, best_ref)
+
+        if winner_sc >= gamma:
+            winner = 0 if best_sup >= best_ref else 1
+            k_win = k_sup if winner == 0 else k_ref
+            vec = p_v[k_win].copy()
+            # Ensure argmax strictly matches the decisive stance rule while preserving calibrated probabilities
+            other = 1 - winner
+            if vec[winner] <= max(vec[other], vec[2]):
+                vec[other] = min(vec[other], vec[winner] - 1e-4)
+                vec[2] = min(vec[2], vec[winner] - 1e-4)
+                vec = np.clip(vec, 1e-6, 1.0)
+            vec /= vec.sum()
+            out_preds[i] = winner
+            out_probs[i] = vec
+        else:
+            vec = p_v[0].copy()
+            vec[2] = max(vec[2], 1.0 - winner_sc, max(vec[0], vec[1]) + 1e-4)
+            vec = np.clip(vec, 1e-6, 1.0)
+            vec /= vec.sum()
+            out_preds[i] = 2
+            out_probs[i] = vec
+
+    return out_preds, out_probs
+
+
+def permute_mnli_head_to_polyverity(model: Any) -> Any:
+    """Read model.config.label2id and permute classifier head to [ent_idx, con_idx, neu_idx] -> [Supports, Refutes, NEI]."""
+    label2id = getattr(model.config, "label2id", None) or {}
+    if not label2id:
+        id2label = getattr(model.config, "id2label", None) or {}
+        label2id = {str(v): int(k) for k, v in id2label.items()}
+    norm_l2i = {str(k).strip().lower(): int(v) for k, v in label2id.items()}
+
+    ent_idx = next((idx for name, idx in norm_l2i.items() if "entail" in name), None)
+    con_idx = next((idx for name, idx in norm_l2i.items() if "contradict" in name), None)
+    neu_idx = next((idx for name, idx in norm_l2i.items() if "neutral" in name), None)
+
+    if ent_idx is not None and con_idx is not None and neu_idx is not None:
+        perm = [ent_idx, con_idx, neu_idx]
+        if sorted(perm) == [0, 1, 2] and perm != [0, 1, 2]:
+            head = getattr(model, "classifier", None)
+            if head is not None and hasattr(head, "weight") and head.weight.shape[0] == 3:
+                w = head.weight.data
+                w_perm = w[perm].clone() if hasattr(w, "clone") else w[perm].copy()
+                if hasattr(head.weight.data, "copy_"):
+                    head.weight.data.copy_(w_perm)
+                else:
+                    head.weight.data = w_perm
                 if getattr(head, "bias", None) is not None and head.bias.shape[0] == 3:
-                    head.bias.copy_(head.bias[perm].clone())
-            print("[V2] Permuted MNLI/XNLI classifier head [0:entail, 1:neutral, 2:contradict] -> [0:Supports, 1:Refutes, 2:NEI]")
+                    b = head.bias.data
+                    b_perm = b[perm].clone() if hasattr(b, "clone") else b[perm].copy()
+                    if hasattr(head.bias.data, "copy_"):
+                        head.bias.data.copy_(b_perm)
+                    else:
+                        head.bias.data = b_perm
+                print(
+                    f"[V2] Permuted NLI classifier head using label2id={norm_l2i} "
+                    f"with perm={perm} -> [0:Supports, 1:Refutes, 2:NEI]"
+                )
     model.config.id2label = dict(LABEL_ID2STR)
     model.config.label2id = dict(LABEL_STR2ID)
     return model
