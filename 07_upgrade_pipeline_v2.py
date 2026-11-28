@@ -221,12 +221,107 @@ def build_reranked_split(
     return out_df
 
 
+def apply_blended_rerank(
+    df: pd.DataFrame,
+    alpha_dense: float,
+) -> pd.DataFrame:
+    """Re-order each row's cached top-5 passages using alpha_dense * dense + (1 - alpha_dense) * rerank_prob."""
+    rows_out: list[dict[str, Any]] = []
+    for rec in df.itertuples(index=False):
+        ids = json.loads(rec.top5_doc_ids)
+        txts = json.loads(rec.top5_texts)
+        lgs = json.loads(rec.top5_langs)
+        r_logits = json.loads(rec.top5_rerank_logits)
+        r_probs = json.loads(rec.top5_rerank_scores)
+        d_scores = json.loads(rec.top5_dense_scores)
+        blended = [
+            float(alpha_dense * float(d) + (1.0 - alpha_dense) * float(r))
+            for d, r in zip(d_scores, r_probs)
+        ]
+        order = np.argsort(-np.asarray(blended, dtype=np.float64)).tolist()
+        rows_out.append(
+            {
+                "id": rec.id,
+                "group_id": rec.group_id,
+                "lang": rec.lang,
+                "source": rec.source,
+                "split": rec.split,
+                "top5_doc_ids": json.dumps([ids[k] for k in order]),
+                "top5_texts": json.dumps([txts[k] for k in order], ensure_ascii=False),
+                "top5_langs": json.dumps([lgs[k] for k in order]),
+                "top5_rerank_logits": json.dumps([r_logits[k] for k in order]),
+                "top5_rerank_scores": json.dumps([r_probs[k] for k in order]),
+                "top5_dense_scores": json.dumps([d_scores[k] for k in order]),
+                "top5_blended_scores": json.dumps([blended[k] for k in order]),
+            }
+        )
+    return pd.DataFrame(rows_out)
+
+
+def tune_dense_rerank_blend(
+    paths: dict[str, Path],
+    rerank_val: pd.DataFrame,
+) -> float:
+    """Grid-search dense vs cross-encoder blend weight on validation Recall@1 / MRR@5 (0 GPU cost)."""
+    xnli_gold_df = pd.read_parquet(paths["xnli_gold_doc_map"])
+    xfact_gold_df = pd.read_parquet(paths["xfact_gold_doc_map"])
+
+    xnli_val_g = xnli_gold_df[xnli_gold_df["split"] == "val"]
+    group_to_all_docs: dict[str, set[str]] = {}
+    for row in xnli_val_g.itertuples(index=False):
+        group_to_all_docs.setdefault(str(row.group_id), set()).add(str(row.gold_doc_id))
+    xf_gold_map: dict[str, set[str]] = {
+        str(row.id): set(json.loads(row.gold_doc_ids))
+        for row in xfact_gold_df.itertuples(index=False)
+    }
+
+    parsed = []
+    for rec in rerank_val.itertuples(index=False):
+        is_xf = str(rec.source).startswith("xfact")
+        gold = xf_gold_map.get(str(rec.id), set()) if is_xf else group_to_all_docs.get(str(rec.group_id), set())
+        if not gold:
+            continue
+        parsed.append(
+            (
+                gold,
+                json.loads(rec.top5_doc_ids),
+                np.asarray(json.loads(rec.top5_dense_scores), dtype=np.float64),
+                np.asarray(json.loads(rec.top5_rerank_scores), dtype=np.float64),
+            )
+        )
+
+    best_alpha = 0.50
+    best_key = (-1.0, -1.0)
+    for alpha in (0.0, 0.20, 0.35, 0.50, 0.65, 0.75, 0.85, 0.92):
+        r1_sum, mrr_sum = 0.0, 0.0
+        for gold, ids, d_sc, r_sc in parsed:
+            order = np.argsort(-(alpha * d_sc + (1.0 - alpha) * r_sc))
+            if ids[int(order[0])] in gold:
+                r1_sum += 1.0
+            for rk, idx in enumerate(order[:5], start=1):
+                if ids[int(idx)] in gold:
+                    mrr_sum += 1.0 / rk
+                    break
+        n = max(1, len(parsed))
+        key = (r1_sum / n, mrr_sum / n)
+        if key > best_key:
+            best_key = key
+            best_alpha = alpha
+
+    print(
+        f"[V2-BLEND] Tuned val dense/reranker blend: alpha_dense={best_alpha:.2f} "
+        f"(Val Recall@1={best_key[0]:.4f}, MRR@5={best_key[1]:.4f})"
+    )
+    return float(best_alpha)
+
+
 def evaluate_reranker_gains(
     paths: dict[str, Path],
     ret_test_dense: pd.DataFrame,
     ret_test_reranked: pd.DataFrame,
+    ret_test_blended: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Compare global corpus Recall@1 / Recall@5 / MRR before vs after Hybrid RRF + bge-reranker-v2-m3."""
+    """Compare global corpus Recall@1 / Recall@5 / MRR across Dense, Pure Reranker, and Blended Reranker."""
     xnli_gold_df = pd.read_parquet(paths["xnli_gold_doc_map"])
     xfact_gold_df = pd.read_parquet(paths["xfact_gold_doc_map"])
 
@@ -284,10 +379,13 @@ def evaluate_reranker_gains(
                     )
         return rows_out
 
-    res_df = pd.DataFrame(
+    frames = (
         _metrics_for_frame(ret_test_dense, "BGE-M3 Dense (V1)")
-        + _metrics_for_frame(ret_test_reranked, "Hybrid RRF + bge-reranker-v2-m3 (V2)")
+        + _metrics_for_frame(ret_test_reranked, "Hybrid RRF + bge-reranker-v2-m3 (Pure)")
     )
+    if ret_test_blended is not None:
+        frames += _metrics_for_frame(ret_test_blended, "Hybrid RRF + Blended Dense+Reranker (V2)")
+    res_df = pd.DataFrame(frames)
     res_df.to_csv(paths["results_dir"] / "v2_reranker_metrics.csv", index=False)
     print("\n[V2-RERANK] Global Corpus Retrieval Improvement (ALL languages):")
     print(res_df[res_df["lang"] == "ALL"].round(4).to_string(index=False))
@@ -360,22 +458,32 @@ def _build_v2_training_frames(
     paths: dict[str, Path],
     xnli_per_lang: int = 15_000,
     hard_neg_ratio: float = 0.20,
+    cross_script_ratio: float = 0.25,
     use_fever: bool = True,
+    alpha_dense: float = 0.50,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Assemble Stage-1 (XNLI + retrieval hard negatives + optional FEVER), Stage-2 (clean top1 X-FACT + replay), and reranked Val."""
+    """Assemble Stage-1 (XNLI + cross-script pairs + gold-checked hard negatives + optional FEVER), Stage-2 (clean top1 X-FACT + replay), and blended reranked Val."""
     xnli_train = pd.read_parquet(paths["xnli_train"])
     xnli_val = pd.read_parquet(paths["xnli_val"])
     xf_train = pd.read_parquet(paths["xfact_train"])
     xf_val = pd.read_parquet(paths["xfact_val"])
 
     ret_train = pd.read_parquet(paths["retrieved_train"])
-    rerank_val = pd.read_parquet(paths["reranked_val"])
+    rerank_val = apply_blended_rerank(pd.read_parquet(paths["reranked_val"]), alpha_dense=alpha_dense)
+    xnli_gold_df = pd.read_parquet(paths["xnli_gold_doc_map"])
 
-    # Map claim id -> list of retrieved passages for train & val
-    train_ret_map: dict[str, list[str]] = {}
+    # Map every XNLI group_id -> ALL 4 parallel-language gold_doc_ids so we NEVER mislabel a translation as NEI!
+    group_gold_ids: dict[str, set[str]] = {}
+    for row in xnli_gold_df.itertuples(index=False):
+        group_gold_ids.setdefault(str(row.group_id), set()).add(str(row.gold_doc_id))
+
+    # Map claim id -> list of (doc_id, text) retrieved passages for train
+    train_ret_map: dict[str, list[tuple[str, str]]] = {}
     for row in ret_train.itertuples(index=False):
         try:
-            train_ret_map[str(row.id)] = [t for t in json.loads(row.top5_texts) if t]
+            dids = json.loads(row.top5_doc_ids)
+            txts = json.loads(row.top5_texts)
+            train_ret_map[str(row.id)] = [(str(d), str(t)) for d, t in zip(dids, txts) if t]
         except Exception:
             train_ret_map[str(row.id)] = []
 
@@ -387,29 +495,53 @@ def _build_v2_training_frames(
         except Exception:
             val_top1_map[str(row.id)] = ""
 
-    # 1) Larger aligned XNLI slice (up to 15k-20k/lang = 60k-80k rows already on Drive)
+    # 1) Larger aligned XNLI slice (15k/lang = 60k rows already on Drive)
     en_groups = xnli_train[xnli_train["lang"] == "en"]["group_id"].unique()[:xnli_per_lang]
-    xnli_sub = xnli_train[xnli_train["group_id"].isin(en_groups)][
-        ["claim", "evidence", "label", "lang", "source"]
+    xnli_sub_full = xnli_train[xnli_train["group_id"].isin(en_groups)][
+        ["group_id", "claim", "evidence", "label", "lang", "source"]
     ].copy()
-    xnli_sub["evidence"] = xnli_sub["evidence"].map(_clean_evidence_text)
+    xnli_sub_full["evidence"] = xnli_sub_full["evidence"].map(_clean_evidence_text)
 
-    # 2) Retrieval-aware Hard Negatives (wrong retrieved passages labeled Not Enough Info = 2)
+    # 1b) Cross-Script Pair Augmentation (25% of aligned XNLI rows):
+    # Pair claim in language L1 with the exact parallel gold premise in a DIFFERENT script L2 != L1 (100% label-exact!).
     rng = np.random.default_rng(SEED)
+    group_lang_ev: dict[str, dict[str, str]] = {}
+    for rec in xnli_sub_full.itertuples(index=False):
+        group_lang_ev.setdefault(str(rec.group_id), {})[str(rec.lang)] = str(rec.evidence)
+
+    swapped_evs: list[str] = []
+    n_cross_script = 0
+    for rec in xnli_sub_full.itertuples(index=False):
+        ev = str(rec.evidence)
+        if rng.random() < cross_script_ratio:
+            alt_map = group_lang_ev.get(str(rec.group_id), {})
+            other_langs = [lg for lg in alt_map.keys() if lg != str(rec.lang)]
+            if other_langs:
+                pick_lg = other_langs[int(rng.integers(0, len(other_langs)))]
+                ev = alt_map[pick_lg]
+                n_cross_script += 1
+        swapped_evs.append(ev)
+    xnli_sub = xnli_sub_full[["claim", "evidence", "label", "lang", "source"]].copy()
+    xnli_sub["evidence"] = swapped_evs
+    print(f"[V2-DATA] Applied label-exact cross-script premise pairing to {n_cross_script:,}/{len(xnli_sub):,} XNLI rows.")
+
+    # 2) Gold-Verified Retrieval Hard Negatives (strictly excludes all 4 parallel gold docs of the claim's group!)
     hard_neg_rows: list[dict[str, Any]] = []
-    # Prefer claims that have pre-retrieved top5 passages in train_top5.parquet
     eligible_ids = set(train_ret_map.keys())
     xnli_elig = xnli_train[xnli_train["id"].astype(str).isin(eligible_ids)]
     target_hn = int(len(xnli_sub) * hard_neg_ratio)
     if len(xnli_elig) > 0 and target_hn > 0:
         sample_df = xnli_elig.sample(n=min(target_hn, len(xnli_elig)), random_state=SEED)
         for rec in sample_df.itertuples(index=False):
+            gold_ids = group_gold_ids.get(str(rec.group_id), set())
             gold_norm = strip_snippet_boilerplate(rec.evidence)
             cands = train_ret_map.get(str(rec.id), [])
             wrong = [
-                _clean_evidence_text(c)
-                for c in cands
-                if strip_snippet_boilerplate(c) != gold_norm and len(strip_snippet_boilerplate(c)) > 12
+                _clean_evidence_text(txt)
+                for did, txt in cands
+                if did not in gold_ids
+                and strip_snippet_boilerplate(txt) != gold_norm
+                and len(strip_snippet_boilerplate(txt)) > 12
             ]
             if wrong:
                 hard_neg_rows.append(
@@ -422,7 +554,7 @@ def _build_v2_training_frames(
                     }
                 )
     hard_neg_df = pd.DataFrame(hard_neg_rows, columns=["claim", "evidence", "label", "lang", "source"])
-    print(f"[V2-DATA] Generated {len(hard_neg_df):,} retrieval hard-negative (NEI) training pairs.")
+    print(f"[V2-DATA] Generated {len(hard_neg_df):,} gold-verified retrieval hard-negative (NEI) training pairs.")
 
     # 3) Optional FEVER fact-checking augmentation
     fever_df = _load_optional_fever_pairs(max_per_class=2000) if use_fever else pd.DataFrame(
@@ -441,7 +573,7 @@ def _build_v2_training_frames(
     for rec in xf_clean.itertuples(index=False):
         cands = train_ret_map.get(str(rec.id), [])
         if cands:
-            xf_evs.append(_clean_evidence_text(cands[0]))
+            xf_evs.append(_clean_evidence_text(cands[0][1]))
         else:
             first_gold = str(rec.evidence).split(" ||| ")[0]
             xf_evs.append(_clean_evidence_text(first_gold))
@@ -451,7 +583,7 @@ def _build_v2_training_frames(
     xf_supports = xf_clean[xf_clean["label"] == 0]
     xf_balanced = pd.concat([xf_clean, xf_supports, xf_supports], ignore_index=True) if len(xf_supports) > 0 else xf_clean
 
-    # Replay XNLI + hard negatives + FEVER Supports/Refutes in Stage 2 (prevents catastrophic forgetting!)
+    # Replay XNLI (with cross-script pairs) + hard negatives + FEVER in Stage 2 (prevents catastrophic forgetting!)
     n_replay = min(len(xf_balanced) * 3, len(xnli_sub))
     replay_xnli = xnli_sub.sample(n=n_replay, random_state=SEED + 1)
     replay_hn = hard_neg_df.sample(n=min(len(xf_balanced), len(hard_neg_df)), random_state=SEED + 2) if len(hard_neg_df) else hard_neg_df
@@ -463,14 +595,14 @@ def _build_v2_training_frames(
         .reset_index(drop=True)
     )
 
-    # 5) Reranked top-1 Validation frame (matches deployment distribution!)
+    # 5) Blended Reranked top-1 Validation frame (matches deployment distribution!)
     val_all = pd.concat([xnli_val, xf_val], ignore_index=True)
     val_df = val_all[["id", "claim", "evidence", "label", "lang", "source"]].copy()
     val_df["evidence"] = [
         val_top1_map.get(str(rid)) or _clean_evidence_text(str(orig).split(" ||| ")[0])
         for rid, orig in zip(val_df["id"], val_df["evidence"])
     ]
-    print(f"[V2-DATA] Stage 1 rows: {len(stage1_df):,} | Stage 2 rows: {len(stage2_df):,} | Reranked Val rows: {len(val_df):,}")
+    print(f"[V2-DATA] Stage 1 rows: {len(stage1_df):,} | Stage 2 rows: {len(stage2_df):,} | Blended Val rows: {len(val_df):,}")
     return stage1_df, stage2_df, val_df
 
 
@@ -643,6 +775,7 @@ def train_verifier_v2(
     paths: dict[str, Path],
     xnli_per_lang: int = 15_000,
     use_fever: bool = True,
+    alpha_dense: float = 0.50,
     force: bool = False,
 ) -> None:
     """Train Verifier V2 (2-stage curriculum from MNLI-XNLI mDeBERTa-v3) to models/mdeberta_v2_best/."""
@@ -652,7 +785,7 @@ def train_verifier_v2(
         return
 
     stage1_df, stage2_df, val_df = _build_v2_training_frames(
-        paths, xnli_per_lang=xnli_per_lang, use_fever=use_fever
+        paths, xnli_per_lang=xnli_per_lang, use_fever=use_fever, alpha_dense=alpha_dense
     )
     prec = get_precision_flags()
     mode = "bf16" if prec["bf16"] else ("fp16" if prec["fp16"] else "fp32")
@@ -799,7 +932,7 @@ def _eval_row(
 
 
 def _plot_v2_progression(prog_df: pd.DataFrame, out_path: Path) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.0), dpi=300)
+    fig, axes = plt.subplots(1, 2, figsize=(15.5, 5.4), dpi=300)
     stages = prog_df["stage"].tolist()
     x = np.arange(len(stages))
     w = 0.26
@@ -890,21 +1023,31 @@ def main(
         rerank_val = pd.read_parquet(paths["reranked_val"])
         rerank_test = pd.read_parquet(paths["reranked_test"])
 
-    evaluate_reranker_gains(paths, ret_test_dense, rerank_test)
+    # Tune dense vs cross-encoder blend weight on validation (0 GPU cost, reuses cached top-5 scores)
+    alpha_dense = tune_dense_rerank_blend(paths, rerank_val)
+    blended_val = apply_blended_rerank(rerank_val, alpha_dense=alpha_dense)
+    blended_test = apply_blended_rerank(rerank_test, alpha_dense=alpha_dense)
+    evaluate_reranker_gains(paths, ret_test_dense, rerank_test, ret_test_blended=blended_test)
 
     # --- Stage C: Train Verifier V2 (unless --skip-train) ---
     if not skip_train:
-        train_verifier_v2(paths, xnli_per_lang=xnli_per_lang, use_fever=not no_fever, force=force)
+        train_verifier_v2(
+            paths,
+            xnli_per_lang=xnli_per_lang,
+            use_fever=not no_fever,
+            alpha_dense=alpha_dense,
+            force=force,
+        )
 
     # --- Stage B + D + E: Full Iterative Progression Evaluation ---
     full_val = pd.concat([xnli_val, xf_val], ignore_index=True)
     full_test = pd.concat([xnli_test, xf_test], ignore_index=True)
 
     dense_top3_map = {str(r.id): [t for t in json.loads(r.top5_texts)[:3] if t] for r in ret_test_dense.itertuples(index=False)}
-    rerank_val_map = {str(r.id): [t for t in json.loads(r.top5_texts)[:3] if t] for r in rerank_val.itertuples(index=False)}
-    rerank_val_scores_map = {str(r.id): [float(x) for x in json.loads(r.top5_rerank_scores)[:3]] for r in rerank_val.itertuples(index=False)}
-    rerank_test_map = {str(r.id): [t for t in json.loads(r.top5_texts)[:3] if t] for r in rerank_test.itertuples(index=False)}
-    rerank_test_scores_map = {str(r.id): [float(x) for x in json.loads(r.top5_rerank_scores)[:3]] for r in rerank_test.itertuples(index=False)}
+    rerank_val_map = {str(r.id): [t for t in json.loads(r.top5_texts)[:3] if t] for r in blended_val.itertuples(index=False)}
+    rerank_val_scores_map = {str(r.id): [float(x) for x in json.loads(r.top5_blended_scores)[:3]] for r in blended_val.itertuples(index=False)}
+    rerank_test_map = {str(r.id): [t for t in json.loads(r.top5_texts)[:3] if t] for r in blended_test.itertuples(index=False)}
+    rerank_test_scores_map = {str(r.id): [float(x) for x in json.loads(r.top5_blended_scores)[:3]] for r in blended_test.itertuples(index=False)}
 
     test_claims = full_test["claim"].astype(str).tolist()
     test_langs = full_test["lang"].astype(str).tolist()
@@ -929,33 +1072,52 @@ def main(
 
     progression_rows: list[dict[str, Any]] = []
 
-    # 1) Evaluate V1 model (baseline progression + Oracle Ceiling + V1+Reranker)
+    # 1) Evaluate V1 model (baseline progression + Blended Reranker + Oracle Ceiling)
     v1_temp = float(load_json(paths["temperature_json"])["temperature"])
     v1_tau = float(load_json(paths["threshold_json"])["threshold"])
     v1_tok = AutoTokenizer.from_pretrained(paths["mdeberta_best_dir"])
     v1_model = AutoModelForSequenceClassification.from_pretrained(paths["mdeberta_best_dir"]).to(device)
 
-    print("[V2-EVAL] Evaluating V1 (joined3, top1, +Reranker top1, Oracle Gold)...")
+    print("[V2-EVAL] Evaluating V1 (joined3, top1, +Blended Rerank top1, Oracle Gold)...")
     v1_j3_logits = _predict_logits(v1_model, v1_tok, test_claims, [" ||| ".join(e) for e in dense_ev_lists], device)
     progression_rows.append(_eval_row("1. V1 Dense joined3", softmax_np(v1_j3_logits, v1_temp), full_test, v1_tau))
 
     v1_t1_logits = _predict_logits(v1_model, v1_tok, test_claims, [_clean_evidence_text(e[0]) for e in dense_ev_lists], device)
     progression_rows.append(_eval_row("2. V1 Dense top1", softmax_np(v1_t1_logits, v1_temp), full_test, v1_tau))
 
+    v1_val_rr_logits = _predict_logits(v1_model, v1_tok, val_claims, [_clean_evidence_text(e[0]) for e in rerank_val_ev_lists], device)
+    v1_val_rr_probs = softmax_np(v1_val_rr_logits, v1_temp)
+
     v1_rr_logits = _predict_logits(v1_model, v1_tok, test_claims, [_clean_evidence_text(e[0]) for e in rerank_test_ev_lists], device)
-    progression_rows.append(_eval_row("3. V1 + Reranker top1", softmax_np(v1_rr_logits, v1_temp), full_test, v1_tau))
+    v1_rr_probs = softmax_np(v1_rr_logits, v1_temp)
+    progression_rows.append(_eval_row("3. V1 + Blended Rerank top1", v1_rr_probs, full_test, v1_tau))
 
     gold_evs = [_clean_evidence_text(str(e).split(" ||| ")[0]) for e in full_test["evidence"]]
     v1_oracle_logits = _predict_logits(v1_model, v1_tok, test_claims, gold_evs, device)
     progression_rows.append(_eval_row("Diag: V1 Oracle Gold", softmax_np(v1_oracle_logits, v1_temp), full_test, v1_tau))
     free_gpu(v1_model, v1_tok)
 
+    # 1b) Off-the-shelf MNLI-XNLI Zero-Shot Diagnostic (proves our 2-stage fine-tuning adds real gains!)
+    print(f"[V2-EVAL] Evaluating zero-shot {VERIFIER_V2_MODEL_NAME} (head-permuted, before V2 fine-tuning)...")
+    zs_tok = AutoTokenizer.from_pretrained(VERIFIER_V2_MODEL_NAME)
+    zs_model = permute_mnli_head_to_polyverity(
+        AutoModelForSequenceClassification.from_pretrained(VERIFIER_V2_MODEL_NAME)
+    ).to(device)
+    zs_val_logits = _predict_logits(zs_model, zs_tok, val_claims, [_clean_evidence_text(e[0]) for e in rerank_val_ev_lists], device)
+    zs_temps = fit_per_language_temperatures(zs_val_logits, val_labels, val_langs)
+    zs_val_probs = apply_per_language_temperature(zs_val_logits, val_langs, zs_temps)
+    zs_thresh = select_abstention_threshold(zs_val_probs, val_labels, target_precision=ABSTENTION_TARGET_PRECISION)
+    zs_test_logits = _predict_logits(zs_model, zs_tok, test_claims, [_clean_evidence_text(e[0]) for e in rerank_test_ev_lists], device)
+    zs_test_probs = apply_per_language_temperature(zs_test_logits, test_langs, zs_temps)
+    progression_rows.append(_eval_row("Diag: MNLI-XNLI Zero-Shot", zs_test_probs, full_test, zs_thresh["threshold"]))
+    free_gpu(zs_model, zs_tok)
+
     # 2) Evaluate & Calibrate Verifier V2 (if trained)
     if (paths["mdeberta_v2_dir"] / "config.json").exists():
         v2_tok = AutoTokenizer.from_pretrained(paths["mdeberta_v2_dir"])
         v2_model = AutoModelForSequenceClassification.from_pretrained(paths["mdeberta_v2_dir"]).to(device)
 
-        print("[V2-EVAL] Running Verifier V2 on reranked Validation (per-language LBFGS calibration)...")
+        print("[V2-EVAL] Running Verifier V2 on blended reranked Validation (per-language LBFGS calibration)...")
         val_v2_per = _predict_per_passage_logits(v2_model, v2_tok, val_claims, rerank_val_ev_lists, device, max_k=3)
         val_top1_logits = val_v2_per[:, 0, :]
 
@@ -998,15 +1160,29 @@ def main(
         cal_ok = [c for c in val_candidates if c[2] <= 0.11] or val_candidates
         best_mode_name, best_vf1, best_vece, best_tinfo, best_tdict = sorted(cal_ok, key=lambda x: -x[1])[0]
 
+        # Tune V1 + V2 calibrated ensemble weight on validation (ablation upper bound)
+        val_best_v2_probs = {"top1": val_top1_probs, "weighted_top3": val_w3_probs, "best3_recal": val_best3_probs}[best_mode_name]
+        best_w_v2, best_ens_vf1 = 0.80, -1.0
+        for w_v2 in (0.60, 0.70, 0.75, 0.80, 0.85, 0.90):
+            ens_vp = w_v2 * val_best_v2_probs + (1.0 - w_v2) * v1_val_rr_probs
+            f1_e = float(f1_score(val_labels, ens_vp.argmax(1), average="macro", zero_division=0))
+            if f1_e > best_ens_vf1:
+                best_ens_vf1 = f1_e
+                best_w_v2 = w_v2
+        val_ens_probs = best_w_v2 * val_best_v2_probs + (1.0 - best_w_v2) * v1_val_rr_probs
+        thresh_ens = select_abstention_threshold(val_ens_probs, val_labels, target_precision=ABSTENTION_TARGET_PRECISION)
+
         save_json(
             {
                 "selected_mode": best_mode_name,
+                "rerank_dense_weight": float(alpha_dense),
                 "temperature": float(best_tdict["global"]),
                 "per_lang_temperatures": best_tdict,
                 "top1_temperatures": temps_top1,
                 "best3_temperatures": temps_best3,
                 "val_macro_f1": best_vf1,
                 "val_ece": best_vece,
+                "ensemble_v2_weight": float(best_w_v2),
             },
             paths["temperature_v2_json"],
         )
@@ -1014,10 +1190,16 @@ def main(
             {k: v for k, v in best_tinfo.items() if k != "curve"} | {"selected_mode": best_mode_name},
             paths["threshold_v2_json"],
         )
-        print(f"[V2-CAL] Selected mode={best_mode_name} | Val Macro-F1={best_vf1:.4f} | Val ECE={best_vece:.4f} | Temps={best_tdict}")
+        print(
+            f"[V2-CAL] Selected mode={best_mode_name} | alpha_dense={alpha_dense:.2f} | "
+            f"Val Macro-F1={best_vf1:.4f} | Val ECE={best_vece:.4f} | Temps={best_tdict}"
+        )
 
-        # Run Verifier V2 on untouched reranked Test set
-        print("[V2-EVAL] Running Verifier V2 on untouched reranked Test set (21,347 rows)...")
+        # Run Verifier V2 on untouched Test set (Dense top1 + Blended Reranked top1/weighted3/best3 + Ensemble + Oracle)
+        print("[V2-EVAL] Running Verifier V2 on untouched Test set (21,347 rows)...")
+        test_v2_dense_logits = _predict_logits(v2_model, v2_tok, test_claims, [_clean_evidence_text(e[0]) for e in dense_ev_lists], device)
+        test_v2_dense_cal = apply_per_language_temperature(test_v2_dense_logits, test_langs, temps_top1)
+
         test_v2_per = _predict_per_passage_logits(v2_model, v2_tok, test_claims, rerank_test_ev_lists, device, max_k=3)
         test_top1_logits = test_v2_per[:, 0, :]
         test_top1_uncal = softmax_np(test_top1_logits, 1.0)
@@ -1038,12 +1220,21 @@ def main(
         test_best3_logits = test_v2_per[np.arange(len(full_test)), test_max_conf_idx]
         test_best3_cal = apply_per_language_temperature(test_best3_logits, test_langs, temps_best3)
 
+        best_test_probs = {
+            "top1": test_top1_cal,
+            "weighted_top3": test_w3_cal,
+            "best3_recal": test_best3_cal,
+        }[best_mode_name]
+        test_ens_cal = best_w_v2 * best_test_probs + (1.0 - best_w_v2) * v1_rr_probs
+
         v2_oracle_logits = _predict_logits(v2_model, v2_tok, test_claims, gold_evs, device)
         v2_oracle_cal = apply_per_language_temperature(v2_oracle_logits, test_langs, temps_top1)
 
-        progression_rows.append(_eval_row("4. V2 + Reranker top1", test_top1_cal, full_test, thresh_top1["threshold"]))
-        progression_rows.append(_eval_row("5. V2 + Reranker weighted3", test_w3_cal, full_test, thresh_w3["threshold"]))
-        progression_rows.append(_eval_row("6. V2 + Reranker best3_recal", test_best3_cal, full_test, thresh_best3["threshold"]))
+        progression_rows.append(_eval_row("4. V2 Dense top1", test_v2_dense_cal, full_test, thresh_top1["threshold"]))
+        progression_rows.append(_eval_row("5. V2 + Blended Rerank top1", test_top1_cal, full_test, thresh_top1["threshold"]))
+        progression_rows.append(_eval_row("6. V2 + Blended Rerank weighted3", test_w3_cal, full_test, thresh_w3["threshold"]))
+        progression_rows.append(_eval_row("7. V2 + Blended Rerank best3_recal", test_best3_cal, full_test, thresh_best3["threshold"]))
+        progression_rows.append(_eval_row(f"8. Calibrated V1+V2 Ensemble ({best_w_v2:.2f})", test_ens_cal, full_test, thresh_ens["threshold"]))
         progression_rows.append(_eval_row("Diag: V2 Oracle Gold", v2_oracle_cal, full_test, thresh_top1["threshold"]))
 
         # Per-language ECE before vs after per-language scaling
@@ -1056,11 +1247,6 @@ def main(
         pd.DataFrame(ece_rows).to_csv(paths["results_dir"] / "v2_ece_per_lang.csv", index=False)
 
         # Per-class metrics for selected V2 mode
-        best_test_probs = {
-            "top1": test_top1_cal,
-            "weighted_top3": test_w3_cal,
-            "best3_recal": test_best3_cal,
-        }[best_mode_name]
         ds_tags = np.where(full_test["source"].str.startswith("xfact"), "X-FACT", "XNLI")
         pc_rows = []
         for ds_name in ("XNLI", "X-FACT"):

@@ -522,6 +522,14 @@ class TestPolyVeritySmoke(unittest.TestCase):
         self.assertEqual(sirius["verdict"], "Supports")
         self.assertFalse(sirius["no_relevant_evidence"])
 
+        # 5) Verify PolyVerity_Master.ipynb parses cleanly as valid JSON with V2 cells
+        import json as _json
+        nb = _json.loads((PROJECT_ROOT / "PolyVerity_Master.ipynb").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(nb["cells"]), 14)
+        all_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+        self.assertIn("07_upgrade_pipeline_v2.py", all_src)
+        self.assertIn("06_evidence_ablation.py", all_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -555,6 +555,7 @@ class LivePolyVerityEngine:
         temp_payload = load_json(temp_path)
         self.temperature = float(temp_payload["temperature"])
         self.selected_mode = str(temp_payload.get("selected_mode", "top1"))
+        self.rerank_dense_weight = float(temp_payload.get("rerank_dense_weight", 0.50))
         self.top1_temps: dict[str, float] = temp_payload.get(
             "top1_temperatures",
             temp_payload.get("per_lang_temperatures", {"global": self.temperature}),
@@ -774,7 +775,8 @@ class LivePolyVerityEngine:
             did = str(self.corpus_ids[idx])
             kb_bonus = KB_TRUST_BONUS if did.startswith("kb_") else 0.0
             if idx in rerank_map:
-                rank_sc = 0.65 * rerank_map[idx] + 0.35 * d_sc + kb_bonus
+                w_d = self.rerank_dense_weight
+                rank_sc = (1.0 - w_d) * rerank_map[idx] + w_d * d_sc + kb_bonus
             else:
                 rank_sc = d_sc + kb_bonus
             blended_pairs.append((rank_sc, idx, d_sc))
