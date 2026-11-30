@@ -38,6 +38,9 @@ gradio_cached_examples/
 .DS_Store
 Thumbs.db
 
+# Internal Team Notes (Local Only)
+docs/TEAMMATE_HANDOFF.md
+
 # Keep Lightweight Evaluation Outputs & Demo Cache in results/
 !results/
 !results/.gitkeep

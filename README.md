@@ -84,8 +84,8 @@ PolyVerity/
 ├── 07_upgrade_pipeline_v2.py         # Non-destructive V2 upgrade (Hybrid RRF + bge-reranker-v2-m3 + MNLI-XNLI V2 + per-lang T)
 ├── kb/
 │   └── curated_factual_passages.json # 160 real factual passages (40 topics x en/hi/ar/ru) incrementally synced to FAISS
-├── PolyVerity_Master.ipynb           # Thin rubric-ready end-to-end Colab notebook
-├── docs/                             # Project briefs, teammate handoff & evaluation rubric
+├── PolyVerity_Master.ipynb           # End-to-end Colab notebook with inline tables & charts
+├── docs/                             # Project briefs, proposal & evaluation criteria
 ├── results/                          # Saved metric CSVs, 300-DPI PNG charts, demo_cache.json
 └── tests/
     └── test_smoke.py                 # Fast local CPU unit & --stub smoke tests
