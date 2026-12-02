@@ -297,6 +297,7 @@ class TestPolyVeritySmoke(unittest.TestCase):
             "05_gradio_demo.py",
             "06_evidence_ablation.py",
             "07_upgrade_pipeline_v2.py",
+            "08_upgrade_pipeline_v3.py",
         ):
             py_compile.compile(str(PROJECT_ROOT / fname), doraise=True)
 
@@ -622,6 +623,73 @@ class TestPolyVeritySmoke(unittest.TestCase):
         self.assertEqual(preds.tolist(), [1, 2])
         self.assertEqual(probs.argmax(axis=1).tolist(), [1, 2])
         self.assertTrue(np.allclose(probs.sum(axis=1), 1.0, atol=1e-6))
+
+    def test_v3_dedup_3way_rrf_and_asymmetric_decisive(self) -> None:
+        # 1) 3-way RRF promotes candidates surfaced by dense + BM25 + Char-TFIDF
+        fused, sc_map = config.reciprocal_rank_fusion_multi(
+            [[10, 20, 30], [20, 40, 10], [20, 50, 30]],
+            weights=[1.0, 0.55, 0.55],
+            top_k=5,
+        )
+        self.assertEqual(fused[0], 20)
+        self.assertEqual(len(fused), 5)
+        self.assertGreater(sc_map[20], sc_map[10])
+
+        # 2) Cross-lingual semantic deduplication removes 4-language parallel copies and frees Top-K slots
+        vecs = np.array(
+            [
+                [1.0, 0.0, 0.0],    # 0: wrong premise (en)
+                [0.98, 0.20, 0.0],  # 1: wrong premise (hi) cos~0.98 -> drop!
+                [0.97, 0.24, 0.0],  # 2: wrong premise (ar) cos~0.97 -> drop!
+                [0.96, 0.28, 0.0],  # 3: wrong premise (ru) cos~0.96 -> drop!
+                [0.0, 1.0, 0.0],    # 4: distinct premise B (en) -> keep!
+                [0.0, 0.0, 1.0],    # 5: distinct gold premise C -> keep!
+            ],
+            dtype=np.float32,
+        )
+        vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+        deduped = config.deduplicate_candidate_indices([0, 1, 2, 3, 4, 5], vecs, top_k=3, dedup_cosine=0.88)
+        self.assertEqual(deduped, [0, 4, 5])
+
+        # dedup_cosine > 1.0 cleanly disables vector dedup for ablation
+        no_dedup = config.deduplicate_candidate_indices([0, 1, 2, 3, 4, 5], vecs, top_k=3, dedup_cosine=1.01)
+        self.assertEqual(no_dedup, [0, 1, 2])
+
+        # 3) Asymmetric Stance-Dominant Decisive Top-K:
+        #   - Row 0: lower-similarity Refutes passage (w=0.45, P_ref=0.52 > P_nei=0.38) rescued by beta=0.5, gamma_ref=0.30
+        #   - Row 1: X-FACT NEI guard: high-similarity snippet (w=0.90) with P_ref=0.40 < P_nei=0.52 MUST stay NEI!
+        #   - Row 2: Strong Supports at rank 6 (beyond top-5) rescued when max_k=8!
+        p8 = np.full((3, 8, 3), np.nan, dtype=np.float64)
+        s8 = np.full((3, 8), np.nan, dtype=np.float64)
+        # Row 0
+        p8[0, 0] = [0.10, 0.15, 0.75]; s8[0, 0] = 0.80
+        p8[0, 1] = [0.10, 0.52, 0.38]; s8[0, 1] = 0.45  # u * 0.52 = sqrt(0.45)*0.52 = 0.349 >= 0.30
+        # Row 1 (NEI override bug regression test)
+        p8[1, 0] = [0.08, 0.40, 0.52]; s8[1, 0] = 0.90  # P_ref < P_nei -> blocked by nei_ratio=1.0!
+        p8[1, 1] = [0.15, 0.25, 0.60]; s8[1, 1] = 0.85
+        # Row 2 (Rank 6 Supports rescued by Top-8)
+        for k in range(5):
+            p8[2, k] = [0.10, 0.10, 0.80]; s8[2, k] = 0.75 - 0.03 * k
+        p8[2, 5] = [0.86, 0.06, 0.08]; s8[2, 5] = 0.55
+
+        preds, probs = config.asymmetric_decisive_topk_aggregation(
+            p8, s8, gamma_sup=0.40, gamma_ref=0.30, beta=0.50, nei_ratio=1.0, max_k=8
+        )
+        self.assertEqual(preds.tolist(), [1, 2, 0])
+        self.assertEqual(probs.argmax(axis=1).tolist(), [1, 2, 0])
+        self.assertTrue(np.allclose(probs.sum(axis=1), 1.0, atol=1e-6))
+
+        # Verify max_k=5 misses rank-6 passage on Row 2 (falls back to NEI)
+        preds_k5, _ = config.asymmetric_decisive_topk_aggregation(
+            p8, s8, gamma_sup=0.40, gamma_ref=0.30, beta=0.50, nei_ratio=1.0, max_k=5
+        )
+        self.assertEqual(preds_k5.tolist(), [1, 2, 2])
+
+        # Verify V3 notebook cell exists
+        import json as _json
+        nb = _json.loads((PROJECT_ROOT / "PolyVerity_Master.ipynb").read_text(encoding="utf-8"))
+        all_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+        self.assertIn("08_upgrade_pipeline_v3.py", all_src)
 
 
 if __name__ == "__main__":

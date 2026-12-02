@@ -96,6 +96,7 @@ VERIFIER_V2_MODEL_CHOICES: dict[str, str] = {
     "mnli-xnli": VERIFIER_V2_MODEL_NAME,
     "2mil7": VERIFIER_V2_ALT_MODEL_NAME,
 }
+VERIFIER_V3_MODEL_NAME = "FacebookAI/xlm-roberta-large"
 FALLBACK_VERIFIER_MODEL_NAME = "xlm-roberta-base"
 NLLB_MODEL_NAME = "facebook/nllb-200-distilled-600M"
 
@@ -167,8 +168,10 @@ def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
     models_dir = root / "models"
     checkpoints_dir = models_dir / "checkpoints"
     checkpoints_v2_dir = models_dir / "checkpoints_v2"
+    checkpoints_v3_dir = models_dir / "checkpoints_v3"
     mdeberta_best_dir = models_dir / "mdeberta_best"
     mdeberta_v2_dir = models_dir / "mdeberta_v2_best"
+    xlmr_v3_dir = models_dir / "xlmr_large_v3_best"
     translations_dir = root / "translations"
     results_dir = root / "results"
 
@@ -182,8 +185,10 @@ def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
         "models_dir": models_dir,
         "checkpoints_dir": checkpoints_dir,
         "checkpoints_v2_dir": checkpoints_v2_dir,
+        "checkpoints_v3_dir": checkpoints_v3_dir,
         "mdeberta_best_dir": mdeberta_best_dir,
         "mdeberta_v2_dir": mdeberta_v2_dir,
+        "xlmr_v3_dir": xlmr_v3_dir,
         "translations_dir": translations_dir,
         "results_dir": results_dir,
         # Canonical Files
@@ -209,10 +214,14 @@ def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
         "reranked_val": retrieved_dir / "val_reranked_top5.parquet",
         "reranked_test": retrieved_dir / "test_reranked_top5.parquet",
         "reranked_cal_clean": retrieved_dir / "cal_clean_reranked_top5.parquet",
+        "reranked_v3_val": retrieved_dir / "val_reranked_v3_top10.parquet",
+        "reranked_v3_test": retrieved_dir / "test_reranked_v3_top10.parquet",
         "temperature_json": models_dir / "temperature.json",
         "threshold_json": models_dir / "threshold.json",
         "temperature_v2_json": models_dir / "temperature_v2.json",
         "threshold_v2_json": models_dir / "threshold_v2.json",
+        "temperature_v3_json": models_dir / "temperature_v3.json",
+        "threshold_v3_json": models_dir / "threshold_v3.json",
         "nllb_cache": translations_dir / "nllb_cache.parquet",
         "demo_cache": results_dir / "demo_cache.json",
         "curated_kb": Path(__file__).resolve().parent / "kb" / "curated_factual_passages.json",
@@ -232,8 +241,10 @@ def ensure_dirs(base_dir: str | Path | None = None) -> dict[str, Path]:
         "models_dir",
         "checkpoints_dir",
         "checkpoints_v2_dir",
+        "checkpoints_v3_dir",
         "mdeberta_best_dir",
         "mdeberta_v2_dir",
+        "xlmr_v3_dir",
         "translations_dir",
         "results_dir",
     ]
@@ -718,6 +729,75 @@ def reciprocal_rank_fusion(
     return [idx for idx, _ in ordered[:top_k]]
 
 
+def reciprocal_rank_fusion_multi(
+    ranked_lists: Sequence[Sequence[int]],
+    weights: Sequence[float] | None = None,
+    rrf_k: int = HYBRID_RRF_K,
+    top_k: int = 80,
+) -> tuple[list[int], dict[int, float]]:
+    """Fuse N candidate rankings (e.g., BGE-M3 dense + BM25 + Char-TFIDF) via weighted RRF."""
+    w_list = list(weights) if weights is not None else [1.0] * len(ranked_lists)
+    scores: dict[int, float] = {}
+    for w, cand_list in zip(w_list, ranked_lists):
+        if w <= 0.0:
+            continue
+        for rank, idx in enumerate(cand_list, start=1):
+            i = int(idx)
+            if i >= 0:
+                scores[i] = scores.get(i, 0.0) + float(w) / (rrf_k + rank)
+    ordered = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:top_k]
+    top_indices = [idx for idx, _ in ordered]
+    top_scores = {idx: float(sc) for idx, sc in ordered}
+    return top_indices, top_scores
+
+
+def deduplicate_candidate_indices(
+    cand_indices: Sequence[int],
+    unit_vecs: np.ndarray | None,
+    top_k: int = 24,
+    dedup_cosine: float = 0.86,
+    norm_texts: Sequence[str] | None = None,
+) -> list[int]:
+    """Greedy unsupervised cross-lingual deduplication over ranked candidate corpus indices.
+
+    Eliminates 4-language parallel-translation crowding (en/hi/ar/ru copies of the same premise)
+    using only FAISS unit-norm vectors and optional boilerplate-stripped text keys.
+    Set dedup_cosine > 1.0 to disable vector deduplication cleanly for ablation.
+    """
+    selected: list[int] = []
+    selected_vecs: list[np.ndarray] = []
+    seen_ids: set[int] = set()
+    seen_texts: set[str] = set()
+    use_vec = unit_vecs is not None and dedup_cosine <= 1.0
+
+    for raw_idx in cand_indices:
+        idx = int(raw_idx)
+        if idx < 0 or idx in seen_ids:
+            continue
+        if norm_texts is not None and 0 <= idx < len(norm_texts):
+            t_key = norm_texts[idx]
+            if t_key and t_key in seen_texts:
+                continue
+        else:
+            t_key = ""
+
+        if use_vec and 0 <= idx < len(unit_vecs):
+            vec = unit_vecs[idx]
+            if selected_vecs:
+                sims = np.asarray(selected_vecs, dtype=np.float32) @ vec
+                if float(np.max(sims)) >= dedup_cosine:
+                    continue
+            selected_vecs.append(vec)
+
+        seen_ids.add(idx)
+        if t_key:
+            seen_texts.add(t_key)
+        selected.append(idx)
+        if len(selected) >= top_k:
+            break
+    return selected
+
+
 def fit_per_language_temperatures(
     logits: np.ndarray,
     labels: np.ndarray,
@@ -840,6 +920,91 @@ def decisive_top5_aggregation(
         else:
             vec = p_v[0].copy()
             vec[2] = max(vec[2], 1.0 - winner_sc, max(vec[0], vec[1]) + 1e-4)
+            vec = np.clip(vec, 1e-6, 1.0)
+            vec /= vec.sum()
+            out_preds[i] = 2
+            out_probs[i] = vec
+
+    return out_preds, out_probs
+
+
+def asymmetric_decisive_topk_aggregation(
+    passage_probs: np.ndarray,
+    passage_scores: np.ndarray,
+    gamma_sup: float = 0.35,
+    gamma_ref: float = 0.25,
+    beta: float = 0.50,
+    nei_ratio: float = 1.0,
+    max_k: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Viva-friendly Asymmetric Stance-Dominant Decisive Top-K aggregation (pure NumPy, 4 scalars).
+
+    Fixes two V2 limitations:
+      1. Retrieval similarity bias against Refutes: contradicting passages have lower cosine/reranker
+         similarity than entailing passages, so separate (gamma_sup, gamma_ref) and dampened retrieval
+         weights w_k**beta prevent Refutes from collapsing into NEI.
+      2. NEI override guard: a passage may only vote for Supports/Refutes if P_k(stance) >= nei_ratio * P_k(NEI),
+         preventing noisy high-similarity web snippets (e.g. X-FACT) from overriding NEI verdicts.
+
+    Returns (preds, probs) where probs has shape (N, 3) and probs.argmax(axis=1) == preds.
+    """
+    probs_arr = np.asarray(passage_probs, dtype=np.float64)
+    scores_arr = np.asarray(passage_scores, dtype=np.float64)
+    if max_k is not None:
+        probs_arr = probs_arr[:, :max_k, :]
+        scores_arr = scores_arr[:, :max_k]
+
+    n = probs_arr.shape[0]
+    out_preds = np.full(n, 2, dtype=np.int64)
+    out_probs = np.zeros((n, 3), dtype=np.float64)
+    out_probs[:, 2] = 1.0
+
+    g_sup = max(float(gamma_sup), 1e-6)
+    g_ref = max(float(gamma_ref), 1e-6)
+    beta_f = float(beta)
+    nei_r = float(nei_ratio)
+
+    for i in range(n):
+        valid = (~np.isnan(probs_arr[i]).any(axis=-1)) & np.isfinite(scores_arr[i])
+        if not np.any(valid):
+            continue
+        p_v = probs_arr[i, valid]
+        w_v = np.clip(scores_arr[i, valid], 0.05, 1.0)
+        u_v = np.power(w_v, beta_f) if beta_f > 0.0 else np.ones_like(w_v)
+
+        sup_ok = p_v[:, 0] >= (nei_r * p_v[:, 2])
+        ref_ok = p_v[:, 1] >= (nei_r * p_v[:, 2])
+
+        sup_sc = np.where(sup_ok, u_v * p_v[:, 0], -1.0)
+        ref_sc = np.where(ref_ok, u_v * p_v[:, 1], -1.0)
+
+        k_sup = int(np.argmax(sup_sc))
+        k_ref = int(np.argmax(ref_sc))
+        best_sup = float(sup_sc[k_sup])
+        best_ref = float(ref_sc[k_ref])
+
+        sup_hit = best_sup >= g_sup
+        ref_hit = best_ref >= g_ref
+
+        if sup_hit or ref_hit:
+            if sup_hit and ref_hit:
+                winner = 0 if (best_sup / g_sup) >= (best_ref / g_ref) else 1
+            else:
+                winner = 0 if sup_hit else 1
+            k_win = k_sup if winner == 0 else k_ref
+            vec = p_v[k_win].copy()
+            other = 1 - winner
+            if vec[winner] <= max(vec[other], vec[2]):
+                vec[other] = min(vec[other], vec[winner] - 1e-4)
+                vec[2] = min(vec[2], vec[winner] - 1e-4)
+                vec = np.clip(vec, 1e-6, 1.0)
+            vec /= vec.sum()
+            out_preds[i] = winner
+            out_probs[i] = vec
+        else:
+            vec = p_v[0].copy()
+            best_pos = max(0.0, best_sup, best_ref)
+            vec[2] = max(vec[2], 1.0 - best_pos, max(vec[0], vec[1]) + 1e-4)
             vec = np.clip(vec, 1e-6, 1.0)
             vec /= vec.sum()
             out_preds[i] = 2
