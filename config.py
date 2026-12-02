@@ -1554,6 +1554,7 @@ class NLLBTranslator:
         batch_size: int = 16,
         max_new_tokens: int = 256,
         num_beams: int = 2,
+        save_disk: bool = True,
     ) -> list[str]:
         """Translate a batch of texts between NLLB-supported languages with persistent caching."""
         if src_lang == tgt_lang:
@@ -1613,12 +1614,13 @@ class NLLBTranslator:
                 results[idx] = trans
                 self._cache[key] = trans
                 self._dirty = True
-            self.save_cache()
+            if save_disk:
+                self.save_cache()
 
         return results
 
-    def translate(self, text: str, src_lang: str, tgt_lang: str) -> str:
-        return self.translate_batch([text], src_lang=src_lang, tgt_lang=tgt_lang, batch_size=1)[0]
+    def translate(self, text: str, src_lang: str, tgt_lang: str, save_disk: bool = False) -> str:
+        return self.translate_batch([text], src_lang=src_lang, tgt_lang=tgt_lang, batch_size=1, save_disk=save_disk)[0]
 
 
 def save_json(data: dict[str, Any], path: Path) -> None:
