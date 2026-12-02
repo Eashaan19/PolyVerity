@@ -756,6 +756,7 @@ def _train_v3_stage(
     epochs: int,
     lr: float,
     eval_steps_cap: int = 800,
+    resume: bool = True,
 ) -> tuple[Any, Any, float]:
     tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
     try:
@@ -857,7 +858,14 @@ def _train_v3_stage(
         f"[V3-TRAIN] src={model_name_or_path} | prec={precision_mode} | bs={bs}x{grad_acc} | "
         f"rows={len(train_df):,} | epochs={epochs} | lr={lr}"
     )
-    trainer.train()
+    # Resume mid-stage from the newest Drive checkpoint so a Colab disconnect never restarts training from zero.
+    last_ckpt = None
+    if resume and Path(ckpt_dir).is_dir():
+        from transformers.trainer_utils import get_last_checkpoint
+        last_ckpt = get_last_checkpoint(str(ckpt_dir))
+        if last_ckpt:
+            print(f"[V3-TRAIN] Resuming from {last_ckpt}")
+    trainer.train(resume_from_checkpoint=last_ckpt)
 
     if nan_cb.nan_triggered:
         free_gpu(model, trainer)
@@ -931,12 +939,12 @@ def train_verifier_v3(
     else:
         try:
             m1, tok1, s1_val_f1 = _train_v3_stage(
-                backbone_name, stage1_df, val_df, s1_ckpt, mode, epochs=s1_epochs, lr=1.2e-5, eval_steps_cap=800
+                backbone_name, stage1_df, val_df, s1_ckpt, mode, epochs=s1_epochs, lr=1.2e-5, eval_steps_cap=800, resume=not force
             )
         except RuntimeError:
             print("[WARN] Stage 1 failed in mixed precision; retrying in fp32...")
             m1, tok1, s1_val_f1 = _train_v3_stage(
-                backbone_name, stage1_df, val_df, s1_ckpt / "fp32", "fp32", epochs=s1_epochs, lr=1.2e-5, eval_steps_cap=800
+                backbone_name, stage1_df, val_df, s1_ckpt / "fp32", "fp32", epochs=s1_epochs, lr=1.2e-5, eval_steps_cap=800, resume=not force
             )
         m1.save_pretrained(s1_dir)
         tok1.save_pretrained(s1_dir)
@@ -955,12 +963,12 @@ def train_verifier_v3(
     # Stage 2 (light X-FACT adaptation with 5x XNLI replay)
     try:
         m2, tok2, s2_val_f1 = _train_v3_stage(
-            str(s1_dir), stage2_df, val_df, s2_ckpt, mode, epochs=1, lr=5.0e-6, eval_steps_cap=200
+            str(s1_dir), stage2_df, val_df, s2_ckpt, mode, epochs=1, lr=5.0e-6, eval_steps_cap=200, resume=not force
         )
     except RuntimeError:
         print("[WARN] Stage 2 failed in mixed precision; retrying in fp32...")
         m2, tok2, s2_val_f1 = _train_v3_stage(
-            str(s1_dir), stage2_df, val_df, s2_ckpt / "fp32", "fp32", epochs=1, lr=5.0e-6, eval_steps_cap=200
+            str(s1_dir), stage2_df, val_df, s2_ckpt / "fp32", "fp32", epochs=1, lr=5.0e-6, eval_steps_cap=200, resume=not force
         )
 
     # Guard: if Stage 2 dropped Val Macro-F1 by > 0.008, keep Stage 1 weights cleanly

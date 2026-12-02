@@ -100,6 +100,50 @@ CURATED_DEMO_CLAIMS: list[dict[str, str]] = [
 # get a small ranking bonus over scraped web snippets when choosing the passage the verdict is based on.
 KB_TRUST_BONUS = 0.05
 
+# Verdict words and sentences in all 4 languages for the "verdict in all languages" panel.
+# Hand-written (not machine-translated) so the verdict itself is never mistranslated.
+MULTI_VERDICT_WORDS: dict[str, dict[str, str]] = {
+    "Supports": {"en": "SUPPORTED", "hi": "समर्थित", "ar": "مدعوم", "ru": "ПОДТВЕРЖДЕНО"},
+    "Refutes": {"en": "REFUTED", "hi": "खंडित", "ar": "مُفنَّد", "ru": "ОПРОВЕРГНУТО"},
+    "Not Enough Info": {"en": "NOT ENOUGH INFO", "hi": "पर्याप्त जानकारी नहीं", "ar": "معلومات غير كافية", "ru": "НЕДОСТАТОЧНО ДАННЫХ"},
+    ABSTAIN_LABEL: {"en": "UNVERIFIED", "hi": "असत्यापित", "ar": "غير مُتحقَّق منه", "ru": "НЕ ПРОВЕРЕНО"},
+    NO_EVIDENCE_LABEL: {"en": "NO EVIDENCE FOUND", "hi": "कोई प्रमाण नहीं मिला", "ar": "لم يُعثر على أدلة", "ru": "ДОКАЗАТЕЛЬСТВ НЕ НАЙДЕНО"},
+}
+MULTI_SENTENCES: dict[str, dict[str, str]] = {
+    "Supports": {
+        "en": "The most relevant evidence backs this claim.",
+        "hi": "सबसे प्रासंगिक प्रमाण इस दावे का समर्थन करता है।",
+        "ar": "أكثر الأدلة صلةً تؤيد هذا الادعاء.",
+        "ru": "Наиболее релевантные данные подтверждают это утверждение.",
+    },
+    "Refutes": {
+        "en": "The most relevant evidence contradicts this claim.",
+        "hi": "सबसे प्रासंगिक प्रमाण इस दावे का खंडन करता है।",
+        "ar": "أكثر الأدلة صلةً تُفنِّد هذا الادعاء.",
+        "ru": "Наиболее релевантные данные опровергают это утверждение.",
+    },
+    "Not Enough Info": {
+        "en": "Related evidence was found, but it neither confirms nor contradicts the claim.",
+        "hi": "संबंधित प्रमाण मिला, लेकिन वह इस दावे की न तो पुष्टि करता है और न ही खंडन।",
+        "ar": "عُثر على أدلة ذات صلة، لكنها لا تؤكد الادعاء ولا تنفيه.",
+        "ru": "Найдены связанные данные, но они не подтверждают и не опровергают утверждение.",
+    },
+    ABSTAIN_LABEL: {
+        "en": "The model is not confident enough to give a verdict.",
+        "hi": "मॉडल निर्णय देने के लिए पर्याप्त रूप से आश्वस्त नहीं है।",
+        "ar": "النموذج غير واثق بما يكفي لإصدار حكم.",
+        "ru": "Модель недостаточно уверена, чтобы вынести вердикт.",
+    },
+    NO_EVIDENCE_LABEL: {
+        "en": "Nothing in the evidence index is close enough, so PolyVerity does not guess.",
+        "hi": "प्रमाण संग्रह में कुछ भी पर्याप्त रूप से मेल नहीं खाता, इसलिए PolyVerity अनुमान नहीं लगाता।",
+        "ar": "لا يوجد في قاعدة الأدلة ما يطابق بدرجة كافية، لذلك لا يخمّن PolyVerity.",
+        "ru": "В базе доказательств нет ничего достаточно близкого, поэтому PolyVerity не угадывает.",
+    },
+}
+CONFIDENCE_WORD: dict[str, str] = {"en": "Confidence", "hi": "विश्वास", "ar": "الثقة", "ru": "Уверенность"}
+ORIGINAL_WORD: dict[str, str] = {"en": "original", "hi": "मूल", "ar": "الأصل", "ru": "оригинал"}
+
 # High-contrast verdict colours (white text on each passes WCAG AA); always paired with an icon + word.
 VERDICT_COLORS = {
     "Supports": "#166534",
@@ -435,6 +479,12 @@ class StubPolyVerityEngine:
             "explanation": explanation,
         }
 
+    def translate_claim(self, text: str, src_lang: str, tgt_lang: str) -> str:
+        if src_lang == tgt_lang:
+            return normalize_text(text)
+        tag = {"en": "[Translated]", "hi": "[अनुवादित]", "ar": "[مترجم]", "ru": "[Перевод]"}[tgt_lang]
+        return f"{tag} {normalize_text(text)}"
+
     def translate(self, text: str, src_lang: str = "auto", tgt_lang: str = "en") -> dict[str, Any]:
         """Stub translation (no NLLB loaded): marks the text so the UI flow can be tested offline."""
         t0 = time.perf_counter()
@@ -455,12 +505,8 @@ class StubPolyVerityEngine:
             self.default_min_evidence_score if min_evidence_score is None else min_evidence_score
         )
         norm_en = normalize_text(en_claim)
-        translations = {
-            "en": norm_en,
-            "hi": f"[अनुवादित] {norm_en}",
-            "ar": f"[مترجم] {norm_en}",
-            "ru": f"[Перевод] {norm_en}",
-        }
+        src = detect_lang(norm_en)
+        translations = {lang: self.translate_claim(norm_en, src, lang) for lang in LANGS}
         rows = []
         for idx, lang in enumerate(LANGS):
             res = self.fact_check(translations[lang], threshold=tau, min_evidence_score=min_ev)
@@ -470,6 +516,7 @@ class StubPolyVerityEngine:
                     "lang": lang,
                     "language_name": LANG_NAMES[lang],
                     "translated_claim": translations[lang],
+                    "is_source": lang == src,
                     "ours_verdict": res["verdict"],
                     "ours_raw_label": res["raw_pred_label"],
                     "ours_confidence": res["confidence"],
@@ -898,12 +945,18 @@ class LivePolyVerityEngine:
             "explanation": localized_expl if lang == "en" else f"{localized_expl}\n\n[EN] {en_expl}",
         }
 
+    def translate_claim(self, text: str, src_lang: str, tgt_lang: str) -> str:
+        """Translate a claim between any two of the 4 languages (NLLB-200, cached on Drive)."""
+        if src_lang == tgt_lang:
+            return normalize_text(text)
+        return self.nllb.translate(normalize_text(text), src_lang=src_lang, tgt_lang=tgt_lang)
+
     def translate(self, text: str, src_lang: str = "auto", tgt_lang: str = "en") -> dict[str, Any]:
         """Translate between EN / HI / AR / RU with the project's NLLB-200 translator (cached on disk)."""
         t0 = time.perf_counter()
         norm = normalize_text(text)
         src = detect_lang(norm) if src_lang in (None, "", "auto") else src_lang
-        out = norm if src == tgt_lang else self.nllb.translate(norm, src_lang=src, tgt_lang=tgt_lang)
+        out = self.translate_claim(norm, src, tgt_lang)
         return {"mode": "live", "source_text": norm, "src_lang": src, "tgt_lang": tgt_lang, "translation": out,
                 "engine": "NLLB-200 (distilled 600M)", "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
 
@@ -927,9 +980,10 @@ class LivePolyVerityEngine:
             ):
                 return cached_t2
 
+        src = detect_lang(norm_en)
         rows = []
         for lang in LANGS:
-            tr_claim = norm_en if lang == "en" else self.nllb.translate(norm_en, src_lang="en", tgt_lang=lang)
+            tr_claim = self.translate_claim(norm_en, src, lang)
             res = self.fact_check(tr_claim, threshold=tau, min_evidence_score=min_ev, bypass_cache=True)
 
             toks = re.findall(r"\w+", tr_claim.lower(), flags=re.UNICODE)
@@ -942,6 +996,7 @@ class LivePolyVerityEngine:
                     "lang": lang,
                     "language_name": LANG_NAMES[lang],
                     "translated_claim": tr_claim,
+                    "is_source": lang == src,
                     "ours_verdict": res["verdict"],
                     "ours_raw_label": res["raw_pred_label"],
                     "ours_confidence": res["confidence"],
@@ -2024,6 +2079,15 @@ body.pv-throwing .gradio-container { z-index: auto !important; }
 
 .np-nav { flex-wrap: nowrap !important; gap: 5px !important; }
 .np-nav-btn { padding: 6px 4px !important; font-size: 13px !important; letter-spacing: .6px !important; white-space: nowrap !important; }
+
+/* ---------- Verdict in all 4 languages ---------- */
+.np-ml-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0; border-top: 1.5px solid var(--ink); }
+.np-ml { padding: 8px 10px; border-bottom: 1px dashed rgba(26,23,20,.35); }
+.np-ml:nth-child(odd) { border-right: 1px dashed rgba(26,23,20,.35); }
+.np-ml-lang { font-family: var(--label); font-size: 13px; letter-spacing: 1.2px; text-transform: uppercase; color: var(--red); }
+.np-ml-claim { font-size: 15px; line-height: 1.4; margin: 2px 0 6px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.np-ml-stamp { font-size: 14px !important; padding: 3px 8px !important; border-width: 3px !important; letter-spacing: 1px !important; animation: none !important; transform: rotate(-4deg) !important; }
+.np-ml-sent { font-size: 13px; color: var(--ink-2); font-style: italic; margin-top: 5px; line-height: 1.35; }
 @media (max-width: 1250px) { .np-cols, .np-letters { column-count: 1; } .np-result-grid { grid-template-columns: 1fr; } }
 @media (max-width: 900px) {
   .gradio-container { padding-left: 10px !important; padding-right: 10px !important; }
@@ -2223,6 +2287,29 @@ def _render_evidence_html(
     )
 
 
+def _render_multilang_html(res: dict[str, Any], translations: dict[str, str]) -> str:
+    """The verdict shown in English, Hindi, Arabic and Russian side by side (hand-written verdict words)."""
+    verdict = res["verdict"]
+    color = VERDICT_COLORS.get(verdict, "#38322c")
+    src = res["detected_lang"]
+    show_conf = not res.get("no_relevant_evidence")
+    cards = []
+    for lang in LANGS:
+        d = "rtl" if lang == "ar" else "ltr"
+        word = MULTI_VERDICT_WORDS.get(verdict, {}).get(lang, _short(verdict))
+        sentence = MULTI_SENTENCES.get(verdict, {}).get(lang, "")
+        conf = f" · {CONFIDENCE_WORD[lang]}: {float(res['confidence']):.0%}" if show_conf else ""
+        tag = f" · {ORIGINAL_WORD[lang]}" if lang == src else ""
+        cards.append(
+            f"<div class='np-ml' dir='{d}'><div class='np-ml-lang'>{html.escape(NATIVE_NAMES.get(lang, lang))}{html.escape(tag)}</div>"
+            f"<div class='np-ml-claim'>“{html.escape(translations.get(lang, ''))}”</div>"
+            f"<span class='np-stamp np-ml-stamp' style='--vc:{color};'>{VERDICT_ICON.get(verdict, '')} {html.escape(word)}</span>"
+            f"<div class='np-ml-sent'>{html.escape(sentence)}{html.escape(conf)}</div></div>"
+        )
+    return (f"<div class='np'><div class='np-src-h'>Verdict in all 4 languages</div>"
+            f"<div class='np-ml-grid'>{''.join(cards)}</div></div>")
+
+
 def _render_stress_html(out: dict[str, Any]) -> str:
     """4-language adversarial stress test: PolyVerity vs the BM25 baseline, with match / flip markers per language."""
     rows = out["rows"]
@@ -2251,9 +2338,10 @@ def _render_stress_html(out: dict[str, Any]) -> str:
     for i, (r, lab, base) in enumerate(zip(rows, ours_labels, base_labels)):
         shown = r["ours_verdict"]
         d = "rtl" if r["lang"] == "ar" else "ltr"
-        ref_o, ref_b = ours_labels[0], base_labels[0]
-        o_mark = "<span class='np-ref'>reference</span>" if i == 0 else mark(lab, ref_o)
-        b_mark = "<span class='np-ref'>reference</span>" if i == 0 else mark(base, ref_b)
+        ref_i = next((k for k, row in enumerate(rows) if row.get("is_source")), 0)
+        ref_o, ref_b = ours_labels[ref_i], base_labels[ref_i]
+        o_mark = "<span class='np-ref'>original</span>" if i == ref_i else mark(lab, ref_o)
+        b_mark = "<span class='np-ref'>original</span>" if i == ref_i else mark(base, ref_b)
         cards.append(
             f"<div class='np-dispatch' style='animation-delay:{i * 0.12:.2f}s'>"
             f"<div class='city'>{html.escape(NATIVE_NAMES.get(r['lang'], r['language_name']))}</div>"
@@ -2470,11 +2558,20 @@ def build_gradio_app(engine: Any) -> Any:
 
     ver_tag = str(getattr(engine, "verifier_version", "v1")).upper()
 
-    def run_tab1(claim_text: str, threshold: float, min_ev_score: float) -> tuple[str, str]:
+    def _all_languages(res: dict[str, Any]) -> str:
+        src = res["detected_lang"]
+        try:
+            translations = {lang: engine.translate_claim(res["claim"], src, lang) for lang in LANGS}
+        except Exception as exc:  # translation must never break the verdict
+            print(f"[WARN] all-language panel skipped: {exc}")
+            return ""
+        return _render_multilang_html(res, translations)
+
+    def run_tab1(claim_text: str, threshold: float, min_ev_score: float) -> tuple[str, str, str]:
         if not normalize_text(claim_text):
-            return EMPTY_STATE_HTML, ""
+            return EMPTY_STATE_HTML, "", ""
         res = engine.fact_check(claim_text, threshold=threshold, min_evidence_score=min_ev_score)
-        return _render_verdict_html(res), _render_evidence_html(
+        return _render_verdict_html(res), _all_languages(res), _render_evidence_html(
             res["evidences"],
             best_score=res.get("best_evidence_score"),
             min_score=float(min_ev_score),
@@ -2484,14 +2581,14 @@ def build_gradio_app(engine: Any) -> Any:
 
     def run_tab2(en_claim: str, threshold: float, min_ev_score: float) -> str:
         if not normalize_text(en_claim):
-            return ("<div class='np'><div class='np-wait'><div class='big'>Type a claim in English first</div>"
+            return ("<div class='np'><div class='np-wait'><div class='big'>Type a claim first (English, हिन्दी, العربية or Русский)</div>"
                     "<p>Then press the button and our four desks will each check it.</p></div></div>")
         return _render_stress_html(engine.stress_test_4lang(en_claim, threshold=threshold, min_evidence_score=min_ev_score))
 
     def _make_quick_handler(item: dict[str, str]):
-        def _handler(threshold: float, min_ev_score: float) -> tuple[str, str, str, str]:
-            v_html, e_html = run_tab1(item["claim"], threshold, min_ev_score)
-            return item["claim"], item["en_seed"], v_html, e_html
+        def _handler(threshold: float, min_ev_score: float) -> tuple[str, str, str, str, str]:
+            v_html, m_html, e_html = run_tab1(item["claim"], threshold, min_ev_score)
+            return item["claim"], item["en_seed"], v_html, m_html, e_html
         return _handler
 
     def _go_js(pid: str) -> str:
@@ -2551,6 +2648,7 @@ def build_gradio_app(engine: Any) -> Any:
                         for item in examples[i:i + 2]:
                             btn = gr.Button(item["pill"], elem_classes=["np-clip"])
                             quick_btns.append((btn, item))
+                multilang_out = gr.HTML(elem_classes=["pv-bare"])
             with page("right"):
                 gr.HTML(_folio(3, "Today's verdict"), elem_classes=["pv-bare"])
                 verdict_out = gr.HTML(value=EMPTY_STATE_HTML, elem_classes=["pv-bare"])
@@ -2560,10 +2658,10 @@ def build_gradio_app(engine: Any) -> Any:
         with spread("world"):
             with page("left"):
                 nav_row("world")
-                gr.HTML(_section_head(4, "The Stress Test", "One English claim, translated into Hindi, Arabic and Russian. "
+                gr.HTML(_section_head(4, "The Stress Test", "One claim in any of the 4 languages, translated into the other three. "
                                       "A trustworthy checker gives the same verdict every time."), elem_classes=["pv-bare"])
-                gr.HTML(_step_label("1", "Claim in English"), elem_classes=["pv-bare"])
-                en_seed_box = gr.Textbox(lines=2, value=CURATED_DEMO_CLAIMS[3]["en_seed"], label="Claim in English",
+                gr.HTML(_step_label("1", "Your claim", "English, हिन्दी, العربية or Русский"), elem_classes=["pv-bare"])
+                en_seed_box = gr.Textbox(lines=2, value=CURATED_DEMO_CLAIMS[3]["en_seed"], label="Claim (English, Hindi, Arabic or Russian)",
                                          show_label=False)
                 stress_btn = gr.Button("Run the 4-language test  →", elem_classes=["np-go"])
             with page("right"):
@@ -2620,14 +2718,14 @@ def build_gradio_app(engine: Any) -> Any:
                     turn_button("Check a claim now →", "check")
 
         # -------------------------------- Wiring --------------------------------
-        verify_btn.click(fn=run_tab1, inputs=[claim_box, thresh_slider, min_ev_slider], outputs=[verdict_out, evidence_out])
-        claim_box.submit(fn=run_tab1, inputs=[claim_box, thresh_slider, min_ev_slider], outputs=[verdict_out, evidence_out])
-        clear_btn.click(fn=lambda: ("", EMPTY_STATE_HTML, ""), outputs=[claim_box, verdict_out, evidence_out])
+        verify_btn.click(fn=run_tab1, inputs=[claim_box, thresh_slider, min_ev_slider], outputs=[verdict_out, multilang_out, evidence_out])
+        claim_box.submit(fn=run_tab1, inputs=[claim_box, thresh_slider, min_ev_slider], outputs=[verdict_out, multilang_out, evidence_out])
+        clear_btn.click(fn=lambda: ("", EMPTY_STATE_HTML, "", ""), outputs=[claim_box, verdict_out, multilang_out, evidence_out])
         for btn, item in quick_btns:
             btn.click(
                 fn=_make_quick_handler(item),
                 inputs=[thresh_slider, min_ev_slider],
-                outputs=[claim_box, en_seed_box, verdict_out, evidence_out],
+                outputs=[claim_box, en_seed_box, verdict_out, multilang_out, evidence_out],
             )
         stress_btn.click(fn=run_tab2, inputs=[en_seed_box, thresh_slider, min_ev_slider], outputs=[stress_out])
 
