@@ -60,37 +60,37 @@ from config import (
 CURATED_DEMO_CLAIMS: list[dict[str, str]] = [
     {
         "title": "1. Mixed-Script Hindi Health Myth (WHO ने कहा...)",
-        "pill": "HI · Hot water COVID",
+        "pill": "हिन्दी — Does hot water cure COVID?",
         "claim": "WHO ने कहा है कि रोज़ सुबह गर्म पानी पीने से COVID-19 वायरस पूरी तरह खत्म हो जाता है।",
         "en_seed": "The World Health Organization stated that drinking hot water every morning completely cures COVID-19.",
     },
     {
         "title": "2. Russian Mixed-Script Vaccine Claim (COVID-19 вакцина)",
-        "pill": "RU · Vaccine microchips",
+        "pill": "Русский — Microchips in vaccines?",
         "claim": "COVID-19 вакцина содержит микрочипы, которые отслеживают местоположение каждого человека.",
         "en_seed": "The COVID-19 vaccine contains microchips that track every person's location.",
     },
     {
         "title": "3. Arabic RTL Geography Fact (Oceans 71%)",
-        "pill": "AR · Oceans 71%",
+        "pill": "العربية — Oceans cover 71% of Earth?",
         "claim": "تغطي المحيطات حوالي 71 بالمئة من سطح الأرض.",
         "en_seed": "Oceans cover about 71 percent of Earth's surface.",
     },
     {
         "title": "4. Space Myth: Great Wall Visible from the Moon",
-        "pill": "EN · Great Wall from Moon",
+        "pill": "English — Great Wall visible from the Moon?",
         "claim": "The Great Wall of China is clearly visible from the Moon with the naked eye.",
         "en_seed": "The Great Wall of China is clearly visible from the Moon with the naked eye.",
     },
     {
         "title": "5. Astronomy Fact: Brightest Star (Sirius)",
-        "pill": "EN · Sirius brightest star",
+        "pill": "English — Is Sirius the brightest star?",
         "claim": "Sirius is the brightest star in the night sky.",
         "en_seed": "Sirius is the brightest star in the night sky.",
     },
     {
         "title": "6. Out-of-Scope Claim (< 0.60 Relevance Gate)",
-        "pill": "EN · Out-of-scope gate",
+        "pill": "English — Purple penguins (nonsense test)",
         "claim": "The purple penguins of Kepler-442b won three intergalactic chess championships last Tuesday.",
         "en_seed": "The purple penguins of Kepler-442b won three intergalactic chess championships last Tuesday.",
     },
@@ -100,12 +100,13 @@ CURATED_DEMO_CLAIMS: list[dict[str, str]] = [
 # get a small ranking bonus over scraped web snippets when choosing the passage the verdict is based on.
 KB_TRUST_BONUS = 0.05
 
+# High-contrast verdict colours (white text on each passes WCAG AA); always paired with an icon + word.
 VERDICT_COLORS = {
-    "Supports": "#1E8449",
-    "Refutes": "#C0392B",
-    "Not Enough Info": "#2471A3",
-    ABSTAIN_LABEL: "#7D6608",
-    NO_EVIDENCE_LABEL: "#6B7280",
+    "Supports": "#166534",
+    "Refutes": "#b91c1c",
+    "Not Enough Info": "#1d4ed8",
+    ABSTAIN_LABEL: "#92400e",
+    NO_EVIDENCE_LABEL: "#44403c",
 }
 
 
@@ -433,6 +434,15 @@ class StubPolyVerityEngine:
             "evidences": evidences,
             "explanation": explanation,
         }
+
+    def translate(self, text: str, src_lang: str = "auto", tgt_lang: str = "en") -> dict[str, Any]:
+        """Stub translation (no NLLB loaded): marks the text so the UI flow can be tested offline."""
+        t0 = time.perf_counter()
+        norm = normalize_text(text)
+        src = detect_lang(norm) if src_lang in (None, "", "auto") else src_lang
+        out = norm if src == tgt_lang else f"[Stub {LANG_NAMES.get(tgt_lang, tgt_lang)}] {norm}"
+        return {"mode": "stub", "source_text": norm, "src_lang": src, "tgt_lang": tgt_lang, "translation": out,
+                "engine": "stub (NLLB-200 loads in live mode)", "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
 
     def stress_test_4lang(
         self,
@@ -888,6 +898,15 @@ class LivePolyVerityEngine:
             "explanation": localized_expl if lang == "en" else f"{localized_expl}\n\n[EN] {en_expl}",
         }
 
+    def translate(self, text: str, src_lang: str = "auto", tgt_lang: str = "en") -> dict[str, Any]:
+        """Translate between EN / HI / AR / RU with the project's NLLB-200 translator (cached on disk)."""
+        t0 = time.perf_counter()
+        norm = normalize_text(text)
+        src = detect_lang(norm) if src_lang in (None, "", "auto") else src_lang
+        out = norm if src == tgt_lang else self.nllb.translate(norm, src_lang=src, tgt_lang=tgt_lang)
+        return {"mode": "live", "source_text": norm, "src_lang": src, "tgt_lang": tgt_lang, "translation": out,
+                "engine": "NLLB-200 (distilled 600M)", "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+
     def stress_test_4lang(
         self,
         en_claim: str,
@@ -959,94 +978,1102 @@ class LivePolyVerityEngine:
 
 
 # ---------------------------------------------------------------------------
-# HTML Renderers & Gradio Two-Tab Interface
+# UI / UX: "The PolyVerity Times" — an open broadsheet you read, swipe and turn
 # ---------------------------------------------------------------------------
-# Cards use Gradio's own CSS variables so text stays readable in light AND dark mode.
-UI_CSS = """
-.pv-wrap {font-family: inherit; color: var(--body-text-color);}
-.pv-hero {padding: 6px 0 12px;}
-.pv-title {font-size: 30px; font-weight: 850; letter-spacing: -.5px; margin: 0 0 6px;
-           display: flex; align-items: center; gap: 10px; flex-wrap: wrap;}
-.pv-tagline {font-size: 15px; color: var(--body-text-color-subdued); margin: 0 0 10px; max-width: 780px; line-height: 1.45;}
-.pv-pills {display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 4px;}
-.pv-pill {display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700;
-          padding: 4px 11px; border-radius: 999px; border: 1px solid var(--border-color-primary);
-          background: var(--block-background-fill); color: var(--body-text-color);}
-.pv-pill.accent {background: var(--color-accent-soft); border-color: var(--color-accent);}
-.pv-card {border: 1px solid var(--border-color-primary); border-radius: 16px; padding: 18px 20px;
-          background: var(--block-background-fill); margin-bottom: 12px;
-          box-shadow: 0 1px 3px rgba(0,0,0,0.04);}
-.pv-verdict {border-width: 2px;}
-.pv-row {display: flex; align-items: center; gap: 10px; flex-wrap: wrap;}
-.pv-badge {display: inline-flex; align-items: center; gap: 8px; color: #fff; font-weight: 800;
-           font-size: 20px; letter-spacing: .5px; padding: 8px 18px; border-radius: 999px;}
-.pv-sub {font-size: 15px; line-height: 1.5; margin: 10px 0 4px;}
-.pv-meta {font-size: 13px; color: var(--body-text-color-subdued); margin-top: 8px;}
-.pv-meter {position: relative; height: 12px; border-radius: 999px; background: var(--border-color-primary);
-           overflow: visible; margin: 14px 0 4px;}
-.pv-meter > .fill {height: 12px; border-radius: 999px; transition: width .25s ease;}
-.pv-meter > .tick {position: absolute; top: -5px; width: 2px; height: 22px; background: var(--body-text-color);}
-.pv-meter-lbl {display: flex; justify-content: space-between; font-size: 12px;
-               color: var(--body-text-color-subdued);}
-.pv-claim {font-size: 17px; font-weight: 650; margin: 12px 0 0; line-height: 1.4;}
-.pv-chip {display: inline-block; font-size: 12px; font-weight: 700; padding: 3px 9px; border-radius: 999px;
-          border: 1px solid var(--border-color-primary); color: var(--body-text-color);}
-.pv-chip.used {background: var(--color-accent-soft); border-color: var(--color-accent);}
-.pv-ev-text {font-size: 15px; line-height: 1.55; margin: 10px 0 6px;}
-.pv-ev-tr {font-size: 13px; color: var(--body-text-color-subdued); border-left: 3px solid var(--border-color-primary);
-           padding-left: 10px; margin-top: 6px;}
-.pv-rel {display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--body-text-color-subdued); margin-left: auto;}
-.pv-rel > .bar {width: 70px; height: 6px; border-radius: 999px; background: var(--border-color-primary); overflow: hidden;}
-.pv-rel > .bar > i {display: block; height: 6px; background: var(--color-accent);}
-.pv-h {font-size: 13px; font-weight: 750; text-transform: uppercase; letter-spacing: .7px;
-       color: var(--body-text-color-subdued); margin: 18px 0 8px;}
-.pv-grid {display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 12px;}
-.pv-steps {display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-top: 6px;}
-.pv-step {border: 1px dashed var(--border-color-primary); border-radius: 14px; padding: 14px 16px;
-          background: var(--block-background-fill);}
-.pv-step-n {font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .7px;
-            color: var(--color-accent); margin-bottom: 4px;}
-.pv-step-t {font-size: 14px; font-weight: 700; margin-bottom: 4px;}
-.pv-step-d {font-size: 13px; color: var(--body-text-color-subdued); line-height: 1.4;}
-.pv-lang {font-size: 13px; font-weight: 800; text-transform: uppercase; letter-spacing: .6px;
-          color: var(--body-text-color-subdued);}
-.pv-small-badge {display: inline-block; color: #fff; font-weight: 800; font-size: 13px; padding: 4px 11px;
-                 border-radius: 999px; margin-top: 10px;}
-.pv-summary {display: grid; grid-template-columns: 1fr 1fr; gap: 12px;}
-.pv-big {font-size: 30px; font-weight: 800;}
-details.pv-more summary {cursor: pointer; font-size: 13px; color: var(--body-text-color-subdued); margin-top: 10px;}
-.pv-quick-lbl {font-size: 12px; font-weight: 700; color: var(--body-text-color-subdued); margin: 2px 0 4px;}
-"""
-
-EMPTY_STATE_HTML = (
-    "<div class='pv-wrap'><div class='pv-steps'>"
-    "<div class='pv-step'><div class='pv-step-n'>Step 1</div>"
-    "<div class='pv-step-t'>Enter a claim in any script</div>"
-    "<div class='pv-step-d'>Type or click a 1-click example in English, Hindi (Devanagari), Arabic (RTL), or Russian (Cyrillic).</div></div>"
-    "<div class='pv-step'><div class='pv-step-n'>Step 2</div>"
-    "<div class='pv-step-t'>Cross-lingual search &amp; rerank</div>"
-    "<div class='pv-step-d'>BGE-M3 + hybrid RRF + multilingual cross-encoder search all 4 languages directly with no pre-translation.</div></div>"
-    "<div class='pv-step'><div class='pv-step-n'>Step 3</div>"
-    "<div class='pv-step-t'>Calibrated verdict or abstention</div>"
-    "<div class='pv-step-d'>Returns Supports / Refutes / NEI with calibrated confidence — or safely abstains when evidence is missing or unsure.</div></div>"
-    "</div></div>"
+# Design notes:
+#  * Every page is a cream newspaper sheet lying on a dark desk; all text is black ink on paper (very high
+#    contrast), serif body type at 19-22px, so it reads comfortably for every age group.
+#  * Navigation is client-side: choosing a section plays a 3D page-turn, then the next page settles in.
+#  * Verdicts land as rubber stamps (colour + symbol + plain words), so they are clear even without colour.
+UI_FONTS_HEAD = (
+    "<link rel='preconnect' href='https://fonts.googleapis.com'>"
+    "<link rel='preconnect' href='https://fonts.gstatic.com' crossorigin>"
+    "<link rel='stylesheet' href='https://fonts.googleapis.com/css2?"
+    "family=UnifrakturMaguntia&family=Anton&family=Libre+Baskerville:ital,wght@0,400;0,700;1,700&family=Playfair+Display:ital,wght@0,700;0,900;1,700"
+    "&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400"
+    "&family=Oswald:wght@500;700&family=Noto+Serif+Devanagari:wght@400;600;700"
+    "&family=Noto+Naskh+Arabic:wght@400;600;700&display=swap'>"
 )
 
+# Runs once on page load: forces the light paper look and installs the page-turning navigator.
+UI_APP_JS = """
+() => {
+  const dropDark = () => { document.body.classList.remove('dark');
+    document.querySelectorAll('.dark').forEach(e => e.classList.remove('dark')); };
+  dropDark(); setTimeout(dropDark, 300);
+  if (window.__pvInstalled) return; window.__pvInstalled = true;
+
+  /* ---- Motion: one progress value p (0..1) drives everything, eased with the same curve the Thryd app
+     uses in framer-motion: cubic-bezier(0.22, 1, 0.36, 1). ---- */
+  const bezier = (x1, y1, x2, y2) => {
+    const A = (a, b) => 1 - 3 * b + 3 * a, B = (a, b) => 3 * b - 6 * a, C = a => 3 * a;
+    const calc = (t, a, b) => ((A(a, b) * t + B(a, b)) * t + C(a)) * t;
+    const slope = (t, a, b) => 3 * A(a, b) * t * t + 2 * B(a, b) * t + C(a);
+    return x => {
+      if (x <= 0) return 0; if (x >= 1) return 1;
+      let t = x;
+      for (let i = 0; i < 8; i++) { const s = slope(t, x1, x2); if (Math.abs(s) < 1e-6) break; t -= (calc(t, x1, x2) - x) / s; }
+      let lo = 0, hi = 1;
+      for (let i = 0; i < 20 && Math.abs(calc(t, x1, x2) - x) > 1e-5; i++) {
+        if (calc(t, x1, x2) < x) lo = t; else hi = t; t = (lo + hi) / 2; }
+      return calc(t, y1, y2);
+    };
+  };
+  const EASE = bezier(0.22, 1, 0.36, 1);          // Thryd's curve: snapping home after a drag / swipe
+  const EASE_TURN = bezier(0.6, 0.02, 0.3, 1);     // full page turn: gentle lift, smooth sweep, soft landing
+  const animate = (from, to, ms, onUpdate, ease = EASE) => new Promise(res => {
+    const t0 = performance.now();
+    const frame = now => { const k = Math.min(1, (now - t0) / ms); onUpdate(from + (to - from) * ease(k));
+      if (k < 1) requestAnimationFrame(frame); else res(); };
+    requestAnimationFrame(frame);
+  });
+
+  const ORDER = ['cover', 'check', 'world', 'translate', 'guide'];
+  const spread = id => document.getElementById('pv-spread-' + id);
+  const pagesOf = el => [el.querySelector('.np-left'), el.querySelector('.np-right')];
+  const host = () => document.querySelector('.gradio-container') || document.body;
+  const narrow = () => window.innerWidth < 900;
+  let current = 'cover', busy = false;
+
+  /* A newspaper never scrolls: each page is scaled (CSS zoom) just enough for its content to fit the sheet. */
+  const fitPage = pg => {
+    if (narrow()) { pg.style.removeProperty('--fit'); return; }
+    pg.style.setProperty('--fit', '1');
+    for (let i = 0; i < 3; i++) {
+      const need = pg.scrollHeight, have = pg.clientHeight;
+      if (need <= have + 1) break;
+      const cur = parseFloat(pg.style.getPropertyValue('--fit')) || 1;
+      pg.style.setProperty('--fit', Math.max(0.78, cur * (have / need) * 0.995).toFixed(4));
+    }
+  };
+  const fitAll = () => document.querySelectorAll('.np-spread.pv-active .np-page, #pv-spread-cover:not(.pv-inactive) .np-page').forEach(fitPage);
+  let fitQueued = false;
+  const queueFit = () => { if (fitQueued) return; fitQueued = true; requestAnimationFrame(() => { fitQueued = false; fitAll(); }); };
+  window.addEventListener('resize', queueFit);
+  new MutationObserver(muts => { if (muts.some(m => !(m.target.closest && m.target.closest('.np-leaf, .np-under, .np-rail')))) queueFit(); })
+    .observe(document.body, { childList: true, subtree: true, characterData: true });
+  if (document.fonts) document.fonts.ready.then(queueFit);
+
+  const show = id => { ORDER.forEach(p => { const el = spread(p); if (!el) return;
+    el.classList.toggle('pv-active', p === id); el.classList.toggle('pv-inactive', p !== id); }); fitAll(); };
+
+  const layer = (cls, left, top, w, h) => { const d = document.createElement('div'); d.className = cls;
+    Object.assign(d.style, { left: left + 'px', top: top + 'px', width: w + 'px', height: h + 'px' }); return d; };
+  const cloneOf = (src, W, H, x, y) => {
+    const c = src.cloneNode(true); c.removeAttribute('id'); c.querySelectorAll('[id]').forEach(n => n.removeAttribute('id'));
+    c.classList.add('np-clone'); c.classList.remove('np-settle-f', 'np-settle-b');
+    Object.assign(c.style, { position: 'absolute', left: (-x) + 'px', top: (-y) + 'px', height: (src.offsetHeight || H) + 'px',
+      margin: '0', transform: 'none', opacity: '1', visibility: 'visible' });
+    ['width', 'max-width', 'min-width'].forEach(k => c.style.setProperty(k, k === 'width' ? W + 'px' : (k === 'max-width' ? 'none' : '0'), 'important'));
+    c.style.setProperty('flex', 'none', 'important');
+    return c; };
+  const syncScroll = (clone, src) => { if (src.scrollTop) clone.scrollTop = src.scrollTop; };
+
+  /* A newsprint leaf made of N vertical strips chained together: each strip hinges on the previous one, so the
+     sheet BENDS (the free edge trails behind) instead of turning as one stiff board. Faces carry slices of the
+     page clones; per-strip shading follows the curve. */
+  function buildLeaf(rect, H, fwd, liftEl, landEl, offY) {
+    const N = 10, W = rect.width, w = W / N;
+    const leaf = layer('np-leaf', rect.left, rect.top, W, H);
+    leaf.style.perspective = '2400px';
+    leaf.style.perspectiveOrigin = fwd ? '0% 50%' : '100% 50%';
+    const strips = []; let parent = leaf;
+    for (let i = 0; i < N; i++) {
+      const st = document.createElement('div'); st.className = 'np-strip';
+      const left = i === 0 ? (fwd ? 0 : W - w) : (fwd ? w : -w);
+      Object.assign(st.style, { left: left + 'px', top: '0px', width: (w + 0.8) + 'px', height: H + 'px',
+        transformOrigin: fwd ? 'left center' : 'right center' });
+      const fx = fwd ? i * w : W - (i + 1) * w, bx = fwd ? W - (i + 1) * w : i * w;
+      const mk = (src, x, y, back) => { const f = document.createElement('div'); f.className = 'np-face' + (back ? ' np-back' : '');
+        const c = cloneOf(src, W, H, x, y); f.appendChild(c); syncScroll(c, src);
+        const sh = document.createElement('div'); sh.className = 'np-shade'; f.appendChild(sh); st.appendChild(f); return sh; };
+      const fs = mk(liftEl, fx, offY, false), bs = landEl ? mk(landEl, bx, 0, true) : null;
+      parent.appendChild(st); strips.push({ st, fs, bs }); parent = st;
+    }
+    // base angle (deg, signed) + how far the free edge lags behind (deg)
+    const pose = (base, lag, lift) => {
+      const s = fwd ? -1 : 1, k = lag / (N - 1);
+      strips.forEach((t, i) => {
+        const rel = i === 0 ? base : -s * k * (0.6 + 0.8 * i / (N - 1));
+        t.st.style.transform = i === 0 ? `translateZ(${lift}px) rotateY(${rel}deg)` : `rotateY(${rel}deg)`;
+        let cum = base; for (let j = 1; j <= i; j++) cum += -s * k * (0.6 + 0.8 * j / (N - 1));
+        const a = Math.abs(cum) * Math.PI / 180, sh = Math.pow(Math.abs(Math.sin(a)), 1.4);
+        t.fs.style.opacity = (Math.abs(cum) < 90 ? sh * 0.38 : 0).toFixed(3);
+        if (t.bs) t.bs.style.opacity = (Math.abs(cum) >= 90 ? sh * 0.32 : 0).toFixed(3);
+      });
+    };
+    return { leaf, pose };
+  }
+
+  function finishTurn(set, target, fwd, cleanup, landSpread) {
+    return async p0 => {
+      if (p0 < 0.02) await animate(0, 1, 1250, set, EASE_TURN);
+      else await animate(p0, 1, 450 + 500 * (1 - p0), set);
+      cleanup(); current = target; settle(landSpread, fwd); refreshChrome();
+    };
+  }
+
+  /* Turning between two-page spreads (and phone single pages) */
+  function prepare(target) {
+    if (!narrow() && (current === 'cover' || target === 'cover')) return prepareCover(target);
+    const fwd = ORDER.indexOf(target) > ORDER.indexOf(current), s = fwd ? -1 : 1, single = narrow();
+    const cur = spread(current), nxt = spread(target), [cL, cR] = pagesOf(cur);
+    const lift = single ? (cL || cur) : (fwd ? cR : cL), keep = single ? null : (fwd ? cL : cR);
+    const r = lift.getBoundingClientRect(), rk = keep ? keep.getBoundingClientRect() : null;
+    const top = Math.max(r.top, 0), offY = top - r.top;
+    const H = Math.max(160, Math.min(window.innerHeight - top, Math.max(r.bottom, rk ? rk.bottom : 0) - top));
+
+    let under = null;
+    if (keep) { under = layer('np-under', rk.left, top, rk.width, H); const c = cloneOf(keep, rk.width, H, 0, offY);
+      under.appendChild(c); syncScroll(c, keep); }
+    const cast = layer('np-cast', r.left, top, r.width, H);
+    cast.style.background = `linear-gradient(${fwd ? 'to right' : 'to left'}, rgba(20,12,4,.5), rgba(20,12,4,0) 70%)`;
+    show(target);
+    const [nL, nR] = pagesOf(nxt), land = single ? null : (fwd ? nL : nR);
+    const { leaf, pose } = buildLeaf({ left: r.left, top, width: r.width }, H, fwd, lift, land, offY);
+    const h = host(); h.appendChild(cast); if (under) h.appendChild(under); h.appendChild(leaf);
+
+    const set = p => {
+      const q = single ? p * 0.6 : p, curl = Math.sin(q * Math.PI);
+      pose(s * 180 * q, 70 * curl, 30 * curl);
+      cast.style.opacity = (single ? curl : (q < 0.5 ? curl : 0)).toFixed(3);
+      if (under) under.style.filter = `brightness(${1 - Math.max(0, q - 0.5) * 0.3})`;
+      if (single) leaf.style.opacity = String(1 - Math.max(0, (p - 0.55) / 0.45));
+    };
+    set(0);
+    const cleanup = () => { leaf.remove(); cast.remove(); if (under) under.remove(); };
+    return { fwd, set, finish: finishTurn(set, target, fwd, cleanup, nxt),
+      cancel: async p0 => { await animate(p0, 0, 280 + 320 * p0, set); show(current); cleanup(); } };
+  }
+
+  /* Opening the folded cover: it slides from the centre onto the right half, then turns over the fold and lands as
+     the left page of the spread underneath. Closing plays the same motion backwards. */
+  function prepareCover(target) {
+    const opening = current === 'cover';
+    const spreadId = opening ? target : current;
+    const cover = spread('cover').querySelector('.np-page'), sp = spread(spreadId);
+    show(spreadId); sp.style.visibility = 'hidden';
+    const [L, R] = pagesOf(sp); const rR = R.getBoundingClientRect(), H = rR.height, top = Math.max(rR.top, 0);
+    const rS = sp.getBoundingClientRect();
+    show(current); sp.style.visibility = '';
+    // the closed cover sits centred on the desk with the same size as one page (works even while it is hidden)
+    const dx = (rS.left + (rS.width - rR.width) / 2) - rR.left;
+    const { leaf, pose } = buildLeaf({ left: rR.left, top, width: rR.width }, H, true, cover, L, 0);
+    const cast = layer('np-cast', rR.left, top, rR.width, H);
+    cast.style.background = 'linear-gradient(to right, rgba(20,12,4,.5), rgba(20,12,4,0) 70%)';
+    show(spreadId); sp.classList.add('np-opening');
+    const h = host(); h.appendChild(cast); h.appendChild(leaf);
+    const SLIDE = 0.28;
+    const setOpen = u => {          // u: 0 = closed cover in the centre, 1 = fully open spread
+      const a = Math.min(1, u / SLIDE), slide = 1 - (1 - a) * (1 - a) * (1 - a);
+      leaf.style.transform = `translateX(${dx * (1 - slide)}px)`;
+      sp.style.setProperty('--np-open', u >= SLIDE ? '1' : '0');
+      const q = Math.max(0, (u - SLIDE) / (1 - SLIDE)), curl = Math.sin(q * Math.PI);
+      pose(-180 * q, 60 * curl, 26 * curl);
+      cast.style.opacity = (q < 0.5 ? curl : 0).toFixed(3);
+    };
+    const set = p => setOpen(opening ? p : 1 - p);
+    set(0);
+    const cleanup = () => { leaf.remove(); cast.remove(); sp.classList.remove('np-opening'); sp.style.removeProperty('--np-open'); };
+    const landTarget = opening ? spreadId : 'cover';
+    return { fwd: opening, set,
+      finish: async p0 => {
+        if (p0 < 0.02) await animate(0, 1, 1500, set, EASE_TURN); else await animate(p0, 1, 500 + 600 * (1 - p0), set);
+        cleanup(); show(landTarget); current = landTarget; settle(spread(landTarget), opening); refreshChrome(); },
+      cancel: async p0 => { await animate(p0, 0, 300 + 350 * p0, set); cleanup(); show(current); } };
+  }
+
+  function settle(sp, fwd) {
+    if (!sp) return;
+    const [L, R] = pagesOf(sp), el = (narrow() || !L) ? sp : (fwd ? L : R), cls = fwd ? 'np-settle-f' : 'np-settle-b';
+    if (!el) return; el.classList.add(cls); setTimeout(() => el.classList.remove(cls), 700);
+  }
+
+  const neighbour = dir => ORDER[ORDER.indexOf(current) + dir];
+  window.pvDebugTurn = target => prepare(target);   // used only by automated visual checks
+  window.pvGo = async target => {
+    if (busy || !target || target === current || !spread(target)) return;
+    busy = true; hideHint();
+    try { const t = prepare(target); await t.finish(0); } finally { busy = false; }
+  };
+
+  /* ---- Drag / touch swipe: the leaf follows the pointer, then eases home ---- */
+  let drag = null;
+  const NO_SWIPE = 'input, textarea, button, select, a, summary, label, [role=slider], .np-noswipe, .gradio-slider';
+  document.addEventListener('pointerdown', e => {
+    if (busy || e.button > 0 || !e.target.closest('.np-spread') || e.target.closest(NO_SWIPE)) return;
+    drag = { x: e.clientX, y: e.clientY, id: e.pointerId, turn: null, p: 0, hist: [] };
+  });
+  document.addEventListener('pointermove', e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.turn) {
+      if (Math.abs(dy) > 26 && Math.abs(dy) > Math.abs(dx)) { drag = null; return; }
+      if (Math.abs(dx) < 12) return;
+      const target = neighbour(dx < 0 ? 1 : -1);
+      if (!target) { drag = null; return; }
+      busy = true; hideHint(); window.getSelection()?.removeAllRanges(); document.body.classList.add('np-dragging');
+      drag.turn = prepare(target); drag.w = narrow() ? window.innerWidth : window.innerWidth / 2;
+    }
+    drag.p = Math.max(0, Math.min(1, (drag.turn.fwd ? -dx : dx) / (drag.w * 1.25)));
+    drag.hist.push([performance.now(), e.clientX]); if (drag.hist.length > 6) drag.hist.shift();
+    drag.turn.set(drag.p); e.preventDefault();
+  }, { passive: false });
+  const endDrag = async e => {
+    if (!drag || (e && e.pointerId !== drag.id)) return;
+    const d = drag; drag = null; document.body.classList.remove('np-dragging');
+    if (!d.turn) return;
+    const [t0, x0] = d.hist[0] || [0, 0], [t1, x1] = d.hist[d.hist.length - 1] || [1, 0];
+    const v = (x1 - x0) / Math.max(1, t1 - t0), fling = d.turn.fwd ? v < -0.35 : v > 0.35;
+    try { if (d.p > 0.33 || (fling && d.p > 0.03)) await d.turn.finish(d.p); else await d.turn.cancel(d.p); }
+    finally { busy = false; }
+  };
+  document.addEventListener('pointerup', endDrag); document.addEventListener('pointercancel', endDrag);
+
+  /* ---- Laptop trackpad two-finger swipe (horizontal wheel), scrubbed live like the Thryd deck ---- */
+  let wheel = null, wheelTimer = 0;
+  document.addEventListener('wheel', e => {
+    if (!e.target.closest('.np-spread') || Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
+    if (busy && !wheel) return;
+    e.preventDefault();
+    if (!wheel) {
+      if (Math.abs(e.deltaX) < 4) return;
+      const target = neighbour(e.deltaX > 0 ? 1 : -1); if (!target) return;
+      busy = true; hideHint(); wheel = { acc: 0, turn: prepare(target), w: narrow() ? window.innerWidth : window.innerWidth / 2 };
+    }
+    wheel.acc += wheel.turn.fwd ? e.deltaX : -e.deltaX;
+    wheel.p = Math.max(0, Math.min(1, wheel.acc / (wheel.w * 0.9)));
+    wheel.turn.set(wheel.p);
+    clearTimeout(wheelTimer);
+    wheelTimer = setTimeout(async () => { const w = wheel; wheel = null;
+      try { if (w.p > 0.18) await w.turn.finish(w.p); else await w.turn.cancel(w.p); } finally { busy = false; } }, 120);
+  }, { passive: false });
+
+  /* ---- Keyboard, index links, edge arrows and the swipe hint ---- */
+  document.addEventListener('keydown', e => {
+    if (e.target.closest && e.target.closest('input, textarea, select, [contenteditable]')) return;
+    if (e.key === 'ArrowRight') window.pvGo(neighbour(1));
+    if (e.key === 'ArrowLeft') window.pvGo(neighbour(-1));
+    if (e.key === 'Enter' && e.target.closest && e.target.closest('[data-pv-go]')) window.pvGo(e.target.closest('[data-pv-go]').getAttribute('data-pv-go'));
+  });
+  document.addEventListener('click', e => {
+    const t = e.target.closest('[data-pv-go]'); if (t) { e.preventDefault(); window.pvGo(t.getAttribute('data-pv-go')); }
+  });
+  const hint = document.createElement('div'); hint.className = 'np-hint';
+  hint.innerHTML = "<span class='hand'>☞</span> Swipe or drag the paper to turn the page &nbsp;·&nbsp; ← → keys work too";
+  document.body.appendChild(hint);
+  function hideHint() { hint.classList.add('gone'); }
+  function refreshChrome() {}
+
+  /* ---- Opening ceremony: a rolled paper tied with a red ribbon is delivered, untied and unrolled into the cover,
+     then the little papers are thrown out onto the piles at both sides. Click anywhere to skip. ---- */
+  const SMOOTH = 'cubic-bezier(.22,1,.36,1)';
+  async function playIntro() {
+    const cover = document.querySelector('#pv-spread-cover .np-coverpage');
+    if (!cover || window.__pvIntroDone) { document.body.classList.add('pv-cover-shown', 'pv-ready'); return; }
+    window.__pvIntroDone = true;
+    busy = true;
+    const anims = []; let skipped = false;
+    const run = (el, frames, opts) => { const a = el.animate(frames, Object.assign({ fill: 'both' }, opts)); anims.push(a); return a.finished.catch(() => {}); };
+    const skip = () => { skipped = true; anims.forEach(a => { try { a.finish(); } catch (e) {} }); };
+    document.addEventListener('pointerdown', skip, { once: true });
+
+    const rc = cover.getBoundingClientRect();
+    const cx = rc.left + rc.width / 2, cyC = rc.top + rc.height / 2;
+    const foldH = Math.round(Math.max(150, rc.height * 0.27)), half = foldH / 2;
+    const stage = document.createElement('div'); stage.className = 'np-intro';
+    stage.innerHTML = `
+      <div class='np-fold' style='width:${rc.width}px;height:${foldH}px;left:${rc.left}px;top:${cyC - half}px'>
+        <div class='np-flap top'><div class='mast'>The PolyVerity Times</div><div class='rule'></div></div>
+        <div class='np-flap bot'><div class='lines'></div></div>
+        <div class='np-ribbon'>
+          <div class='band'></div>
+          <div class='loop l'></div><div class='loop r'></div>
+          <div class='tail l'></div><div class='tail r'></div>
+          <div class='knot'></div>
+        </div>
+      </div>
+      <div class='np-intro-caption'>Today's edition has arrived</div>`;
+    document.body.appendChild(stage);
+    const fold = stage.querySelector('.np-fold');
+    const q = sel => stage.querySelector(sel), cap = q('.np-intro-caption');
+    const fTop = q('.np-flap.top'), fBot = q('.np-flap.bot');
+
+    // 1. delivery: the folded paper is tossed onto the desk and settles with a soft bounce
+    run(cap, [{ opacity: 0, transform: 'translate(-50%, 10px)' }, { opacity: 1, transform: 'translate(-50%, 0)' }], { duration: 600, delay: 300, easing: SMOOTH });
+    await run(fold, [
+      { transform: 'translateY(-75vh) rotate(-16deg) scale(.9)', opacity: 0 },
+      { transform: 'translateY(16px) rotate(2.5deg) scale(1)', opacity: 1, offset: .7 },
+      { transform: 'translateY(-5px) rotate(-.8deg)', offset: .86 },
+      { transform: 'translateY(0) rotate(0deg)', opacity: 1 }], { duration: 950, easing: 'cubic-bezier(.3,.7,.3,1)' });
+    if (!skipped) await new Promise(r => setTimeout(r, 350));
+
+    // 2. untie: bow loops spin loose, tails drop, the band slips off
+    await Promise.all([
+      run(q('.loop.l'), [{ transform: 'rotate(-35deg)', opacity: 1 }, { transform: 'translate(-60px,-70px) rotate(-260deg) scale(.4)', opacity: 0 }], { duration: 800, easing: SMOOTH }),
+      run(q('.loop.r'), [{ transform: 'rotate(35deg)', opacity: 1 }, { transform: 'translate(60px,-70px) rotate(260deg) scale(.4)', opacity: 0 }], { duration: 800, easing: SMOOTH }),
+      run(q('.knot'), [{ transform: 'scale(1)', opacity: 1 }, { transform: 'scale(0)', opacity: 0 }], { duration: 500, delay: 150, easing: SMOOTH }),
+      run(q('.tail.l'), [{ transform: 'rotate(18deg)', opacity: 1 }, { transform: 'translate(-30px,180px) rotate(70deg)', opacity: 0 }], { duration: 900, delay: 120, easing: 'cubic-bezier(.5,0,.75,0)' }),
+      run(q('.tail.r'), [{ transform: 'rotate(-18deg)', opacity: 1 }, { transform: 'translate(30px,180px) rotate(-70deg)', opacity: 0 }], { duration: 900, delay: 120, easing: 'cubic-bezier(.5,0,.75,0)' }),
+      run(q('.band'), [{ transform: 'translateY(0) scaleY(1)', opacity: 1 }, { transform: 'translateY(170px) scaleY(.6)', opacity: 0 }], { duration: 850, delay: 350, easing: 'cubic-bezier(.5,0,.75,0)' }),
+      run(cap, [{ opacity: 1 }, { opacity: 0 }], { duration: 500, delay: 300 }),
+    ]);
+    if (!skipped) await new Promise(r => setTimeout(r, 200));
+
+    // 3. unfold: the paper opens from the middle crease towards both ends at once
+    const D = rc.height / 2, OPEN = 1300, EASE_OPEN = 'cubic-bezier(.5,.05,.25,1)';
+    document.body.classList.add('pv-unrolling');
+    await Promise.all([
+      run(cover, [{ clipPath: 'inset(50% 0 50% 0)' }, { clipPath: 'inset(0% 0 0% 0)' }], { duration: OPEN, easing: EASE_OPEN }),
+      run(fTop, [
+        { transform: 'translateY(0) perspective(900px) rotateX(0deg)', opacity: 1 },
+        { transform: `translateY(${-D * 0.9}px) perspective(900px) rotateX(58deg)`, opacity: 1, offset: .88 },
+        { transform: `translateY(${-D}px) perspective(900px) rotateX(78deg)`, opacity: 0 }], { duration: OPEN, easing: EASE_OPEN }),
+      run(fBot, [
+        { transform: 'translateY(0) perspective(900px) rotateX(0deg)', opacity: 1 },
+        { transform: `translateY(${D * 0.9}px) perspective(900px) rotateX(-58deg)`, opacity: 1, offset: .88 },
+        { transform: `translateY(${D}px) perspective(900px) rotateX(-78deg)`, opacity: 0 }], { duration: OPEN, easing: EASE_OPEN }),
+    ]);
+    document.body.classList.add('pv-cover-shown'); document.body.classList.remove('pv-unrolling');
+    anims.length = 0; cover.getAnimations().forEach(a => a.cancel());
+    stage.remove();
+
+    // 4. throw-out: the little papers fly from the paper to the piles on both sides
+    document.body.classList.add('pv-ready', 'pv-throwing');
+    const minis = [...document.querySelectorAll('.np-mini')];
+    const flights = minis.map((m, i) => {
+      const r = m.getBoundingClientRect(), dx = cx - (r.left + r.width / 2), dy = cyC - (r.top + r.height / 2);
+      const spin = (i % 2 ? 1 : -1) * (220 + (i * 47) % 160);
+      return run(m, [
+        { translate: `${dx}px ${dy}px`, scale: '0.15', rotate: `${spin}deg`, opacity: 0 },
+        { opacity: 1, offset: 0.15 },
+        { translate: `${dx * 0.08}px ${dy * 0.08 - 30}px`, scale: '1.08', rotate: `${spin * 0.06}deg`, offset: 0.8 },
+        { translate: '0px 0px', scale: '1', rotate: '0deg', opacity: 1 }],
+        { duration: 1000, delay: 80 * (i % 10), easing: SMOOTH, fill: 'backwards' });
+    });
+    await Promise.all(flights);
+    document.body.classList.remove('pv-throwing');
+    document.removeEventListener('pointerdown', skip);
+    busy = false;
+  }
+
+  const init = () => { if (!spread('cover')) return setTimeout(init, 100); show('cover'); refreshChrome();
+    (document.fonts ? document.fonts.ready : Promise.resolve()).then(() => setTimeout(playIntro, 250)); };
+  init();
+}
+"""
+
+UI_CSS = """
+:root { --ink:#1a1714; --ink-2:#38322c; --ink-3:#5a5249; --paper:#e9dabb; --paper-2:#dccaa4; --paper-3:#f1e6cc;
+  --np-noise:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .22  0 0 0 0 .18  0 0 0 0 .12  0 0 0 .13 0'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>");
+  --np-fibre:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='420' height='420'><filter id='f'><feTurbulence type='fractalNoise' baseFrequency='.012 .42' numOctaves='2' seed='7' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .35  0 0 0 0 .28  0 0 0 0 .18  0 0 0 .07 0'/></filter><rect width='100%25' height='100%25' filter='url(%23f)'/></svg>");
+  --np-mottle:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='600' height='600'><filter id='m'><feTurbulence type='fractalNoise' baseFrequency='.006' numOctaves='2' seed='3' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .55  0 0 0 0 .45  0 0 0 0 .25  0 0 0 .10 0'/></filter><rect width='100%25' height='100%25' filter='url(%23m)'/></svg>");
+  --np-crease:linear-gradient(180deg, transparent 49.55%, rgba(60,45,25,.10) 49.9%, rgba(255,255,250,.55) 50.15%, transparent 50.6%);
+  --np-aging:radial-gradient(circle at 16% 78%, rgba(140,92,35,.13), transparent 16%), radial-gradient(circle at 84% 14%, rgba(140,92,35,.10), transparent 13%), radial-gradient(circle at 62% 58%, rgba(140,92,35,.06), transparent 22%), radial-gradient(ellipse at 50% 45%, transparent 48%, rgba(125,80,28,.34) 100%);
+  --red:#b91c1c;
+  --serif:'Source Serif 4','Noto Serif Devanagari','Noto Naskh Arabic',Georgia,'Times New Roman',serif;
+  --head:'Playfair Display','Noto Serif Devanagari','Noto Naskh Arabic',Georgia,serif;
+  --label:'Oswald','Arial Narrow','Noto Serif Devanagari',sans-serif;
+  --gothic:'UnifrakturMaguntia','Old English Text MT',var(--head);
+  --display:'Anton','Oswald',Impact,'Arial Narrow',sans-serif;
+  --bask:'Libre Baskerville','Playfair Display',Georgia,serif; }
+
+/* ---------- The desk ---------- */
+body, gradio-app { background-color: #241c17 !important;
+  background-image: radial-gradient(ellipse at 50% 0%, rgba(255,214,150,.18), transparent 60%),
+    repeating-linear-gradient(92deg, rgba(255,255,255,.018) 0 2px, transparent 2px 9px),
+    linear-gradient(180deg, #3a2d24, #1c1511) !important; background-attachment: fixed !important; }
+.gradio-container, .dark .gradio-container, .gradio-container.dark {
+  background: transparent !important; max-width: none !important; width: 100% !important; margin: 0 !important; padding-left: 76px !important; padding-right: 76px !important;
+  font-family: var(--serif) !important; padding-top: 26px !important;
+  --body-text-color: #1a1714; --body-text-color-subdued: #5a5249; --block-title-text-color: #1a1714;
+  --block-label-text-color: #38322c; --block-info-text-color: #5a5249;
+  --block-background-fill: transparent; --background-fill-primary: #fffaf0; --background-fill-secondary: #efe5cf;
+  --border-color-primary: #1a1714; --input-background-fill: #fffaf0; --input-background-fill-focus: #ffffff;
+  --input-border-color: #1a1714; --input-border-color-focus: #b91c1c; --color-accent: #b91c1c; --color-accent-soft: #f5e1d8;
+  --body-text-size: 19px; --input-text-size: 21px; --block-label-text-size: 17px; --block-info-text-size: 16px;
+  --block-title-text-size: 18px; --slider-color: #1a1714; --block-border-width: 0px; --block-shadow: none;
+  --layout-gap: 14px; --block-padding: 0px; --block-radius: 2px;
+}
+footer { opacity: .8; } footer, footer * { color: #e7dcc7 !important; }
+.pv-bare, .pv-bare > div { background: transparent !important; border: none !important; box-shadow: none !important; padding: 0 !important; }
+
+/* ---------- The open broadsheet (two-page spread with a centre fold) ---------- */
+.np-spread { gap: 0 !important; flex-wrap: nowrap !important; align-items: stretch !important; position: relative;
+  touch-action: pan-y; border-radius: 4px;
+  box-shadow: 0 2px 0 #e6d9bd, 0 4px 0 #d6c7a5, 0 6px 0 #c6b58f, 0 40px 90px rgba(0,0,0,.65) !important; }
+#pv-spread-check:not(.pv-active), #pv-spread-world:not(.pv-active), #pv-spread-translate:not(.pv-active),
+#pv-spread-guide:not(.pv-active), #pv-spread-cover.pv-inactive { display: none !important; }
+.np-page { background-color: var(--paper) !important; color: var(--ink); position: relative; min-width: 0 !important;
+  padding: 30px 40px 40px !important; border: none !important; flex: 1 1 0 !important; }
+.np-left { border-radius: 4px 0 0 4px !important;
+  background-image: var(--np-noise), var(--np-fibre), var(--np-mottle), var(--np-crease), var(--np-aging),
+    linear-gradient(90deg, rgba(0,0,0,.06), transparent 3%, transparent 86%, rgba(60,40,20,.12) 95%, rgba(30,20,10,.30) 100%) !important;
+  background-size: 240px 240px, 420px 420px, 600px 600px, 100% 100%, 100% 100%, 100% 100% !important; }
+.np-right { border-radius: 0 4px 4px 0 !important;
+  background-image: var(--np-noise), var(--np-fibre), var(--np-mottle), var(--np-crease), var(--np-aging),
+    linear-gradient(90deg, rgba(30,20,10,.32) 0%, rgba(60,40,20,.12) 5%, transparent 14%, transparent 97%, rgba(0,0,0,.06)) !important;
+  background-size: 240px 240px, 420px 420px, 600px 600px, 100% 100%, 100% 100%, 100% 100% !important; }
+/* ink soaks slightly into newsprint */
+.np-page .np, .np-page .np * { text-shadow: 0 0 .5px rgba(26,23,20,.35); }
+.np-page .np-stamp, .np-page .np-stamp * { text-shadow: none; }
+/* a peeling corner on the right page invites the reader to turn it */
+.np-spread::after { content: ''; position: absolute; z-index: 5; right: 0; bottom: 0; width: 54px; height: 54px; pointer-events: none;
+  background: linear-gradient(315deg, #2a201a 0 48%, #e2d3b2 50%, #f3ead6 70%, #d9c9a6 100%);
+  border-top-left-radius: 6px; box-shadow: -4px -4px 10px rgba(0,0,0,.15); animation: np-peel 3.2s cubic-bezier(.22,1,.36,1) infinite; }
+@keyframes np-peel { 0%, 60%, 100% { width: 46px; height: 46px; } 75% { width: 74px; height: 74px; } }
+
+/* page-turn layers (built by the page-turn script) */
+.np-leaf { position: fixed; z-index: 60; transform-style: preserve-3d; pointer-events: none; will-change: transform; }
+.np-face { position: absolute; inset: 0; overflow: hidden; backface-visibility: hidden; -webkit-backface-visibility: hidden;
+  background: var(--paper); box-shadow: 0 0 40px rgba(0,0,0,.25); }
+.np-face.np-back { transform: rotateY(180deg); }
+.np-face > .np-clone { flex: none !important; border-radius: 0 !important; min-height: 100%; }
+.np-shade { position: absolute; inset: 0; pointer-events: none; opacity: 0; }
+.np-gloss { position: absolute; inset: -10% -60%; pointer-events: none; opacity: 0;
+  background: linear-gradient(100deg, transparent 38%, rgba(255,255,255,.38) 50%, transparent 62%); }
+.np-under { position: fixed; z-index: 59; overflow: hidden; pointer-events: none; background: var(--paper); }
+.np-under > .np-clone { border-radius: 0 !important; }
+.np-cast { position: fixed; z-index: 58; pointer-events: none; opacity: 0; }
+body.np-dragging, body.np-dragging * { user-select: none !important; cursor: grabbing !important; }
+.np-spread .np-page { cursor: grab; }
+.np-spread .np-page :is(input, textarea, button, select, summary, label) { cursor: auto; }
+.np-spread .np-page button { cursor: pointer; }
+
+/* the newsprint flops into place after landing */
+.np-settle-f { animation: np-settle-f .7s cubic-bezier(.22,1,.36,1); transform-origin: right center; }
+.np-settle-b { animation: np-settle-b .7s cubic-bezier(.22,1,.36,1); transform-origin: left center; }
+@keyframes np-settle-f { 0% { transform: perspective(2400px) rotateY(-9deg) skewY(.8deg); } 45% { transform: perspective(2400px) rotateY(2.5deg); }
+  75% { transform: perspective(2400px) rotateY(-.8deg); } 100% { transform: none; } }
+@keyframes np-settle-b { 0% { transform: perspective(2400px) rotateY(9deg) skewY(-.8deg); } 45% { transform: perspective(2400px) rotateY(-2.5deg); }
+  75% { transform: perspective(2400px) rotateY(.8deg); } 100% { transform: none; } }
+
+/* edge arrows + swipe hint */
+.np-arrow { position: fixed; top: 50%; z-index: 70; transform: translateY(-50%); display: flex; flex-direction: column;
+  align-items: center; gap: 4px; width: 56px; padding: 14px 0; border: 2px solid #f3ead6; border-radius: 999px;
+  background: rgba(26,23,20,.86); color: #f7f1e3; cursor: pointer; font-family: 'Oswald', sans-serif;
+  box-shadow: 0 10px 30px rgba(0,0,0,.45); transition: transform .5s cubic-bezier(.22,1,.36,1), opacity .4s ease, background .2s ease; }
+.np-arrow .sym { font-size: 38px; line-height: .8; }
+.np-arrow .txt { font-size: 10px; letter-spacing: 1px; text-transform: uppercase; writing-mode: vertical-rl; }
+.np-arrow.prev { left: 8px; } .np-arrow.next { right: 8px; }
+.np-arrow:hover { background: #b91c1c; transform: translateY(-50%) scale(1.08); }
+.np-arrow.off { opacity: 0; pointer-events: none; }
+.np-hint { position: fixed; left: 50%; bottom: 22px; z-index: 70; transform: translateX(-50%);
+  font-family: 'Oswald', sans-serif; font-size: 17px; letter-spacing: 1px; color: #f7f1e3; background: rgba(26,23,20,.9);
+  border: 2px solid #f3ead6; padding: 10px 22px; border-radius: 999px; box-shadow: 0 10px 30px rgba(0,0,0,.45);
+  transition: opacity .6s cubic-bezier(.22,1,.36,1), transform .6s cubic-bezier(.22,1,.36,1); white-space: nowrap; }
+.np-hint .hand { display: inline-block; animation: np-swipe 1.8s cubic-bezier(.22,1,.36,1) infinite; }
+@keyframes np-swipe { 0% { transform: translateX(14px); } 60%, 100% { transform: translateX(-14px); } }
+.np-hint.gone { opacity: 0; transform: translate(-50%, 30px); pointer-events: none; }
+
+/* ---------- Masthead ---------- */
+.np { font-family: var(--serif); color: var(--ink); }
+.np-ears { display: grid; grid-template-columns: 150px 1fr 150px; align-items: center; gap: 16px; }
+.np-ear { border: 2px solid var(--ink); padding: 8px 10px; font-family: var(--label); font-size: 13px;
+  letter-spacing: 1.5px; text-transform: uppercase; text-align: center; color: var(--ink-2); line-height: 1.35; }
+.np-ear b { display: block; font-family: var(--serif); font-size: 16px; letter-spacing: 0; text-transform: none; color: var(--ink); }
+.np-mast { font-family: var(--gothic); font-size: clamp(40px, 4.4vw, 82px); text-align: center; line-height: 1;
+  color: var(--ink); animation: np-ink 1.2s ease both; }
+@keyframes np-ink { from { opacity: 0; filter: blur(6px); letter-spacing: 8px; } to { opacity: 1; filter: none; } }
+.np-dateline { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 12px;
+  border-top: 4px double var(--ink); border-bottom: 1.5px solid var(--ink); padding: 8px 2px;
+  font-family: var(--label); font-size: 15px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--ink); }
+
+/* ---------- Front page ---------- */
+.np-h1 { font-family: var(--display); font-weight: 400; font-size: clamp(58px, 7vw, 124px); line-height: .92;
+  text-align: center; letter-spacing: 1px; text-transform: uppercase; margin: 14px 0 4px; color: var(--ink); }
+.np-h1 span { display: inline-block; animation: np-drop .7s cubic-bezier(.2,.9,.3,1.3) both; }
+.np-h1 span:nth-child(2) { animation-delay: .15s; } .np-h1 span:nth-child(3) { animation-delay: .3s; }
+.np-h1 span:nth-child(4) { animation-delay: .45s; } .np-h1 span:nth-child(5) { animation-delay: .6s; }
+.np-h1 span:nth-child(6) { animation-delay: .75s; } .np-h1 span:nth-child(7) { animation-delay: .9s; }
+@keyframes np-drop { from { opacity: 0; transform: translateY(-40px) rotate(-3deg); } to { opacity: 1; transform: none; } }
+.np-deck { font-family: var(--head); font-style: italic; font-weight: 700; font-size: clamp(20px, 2.3vw, 26px);
+  text-align: center; color: var(--ink-2); max-width: 840px; margin: 0 auto 22px; line-height: 1.35; }
+.np-rule { border: 0; border-top: 1.5px solid var(--ink); margin: 18px 0; }
+.np-lead-grid { display: grid; grid-template-columns: 1.7fr 1fr; gap: 30px; border-top: 4px double var(--ink); padding-top: 20px; }
+.np-byline { font-family: var(--label); font-size: 14px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--ink-3); margin-bottom: 10px; }
+.np-cols { column-count: 2; column-gap: 28px; column-rule: 1px solid #b8ab92; font-size: 19px; line-height: 1.62; text-align: justify; hyphens: auto; }
+.np-cols p { margin: 0 0 12px; }
+.np-cols p:first-child::first-letter { float: left; font-family: var(--head); font-weight: 900; font-size: 74px;
+  line-height: .82; padding: 6px 8px 0 0; color: var(--red); }
+.np-exhibit { border: 2px solid var(--ink); padding: 16px; background: var(--paper-3); position: relative;
+  box-shadow: 6px 6px 0 var(--ink); }
+.np-exhibit-lbl { font-family: var(--label); font-size: 14px; letter-spacing: 2px; text-transform: uppercase; color: var(--ink-3); }
+.np-exhibit-claim { font-family: var(--head); font-weight: 700; font-size: 25px; line-height: 1.25; margin: 10px 0 70px; }
+.np-exhibit .np-stamp { position: absolute; right: 18px; bottom: 74px; font-size: 40px; animation-delay: 1.1s; }
+.np-caption { font-style: italic; font-size: 16px; color: var(--ink-2); border-top: 1px solid var(--ink); padding-top: 8px; line-height: 1.45; }
+
+/* Rubber stamp */
+.np-stamp { display: inline-block; font-family: var(--label); font-weight: 700; text-transform: uppercase; letter-spacing: 3px;
+  color: var(--vc, var(--red)); border: 6px double var(--vc, var(--red)); padding: 8px 18px; border-radius: 8px;
+  transform: rotate(-11deg); line-height: 1.05; text-align: center; background: rgba(255,255,255,.35);
+  mix-blend-mode: multiply; animation: np-slam .55s cubic-bezier(.2,1.4,.4,1) both .2s;
+  -webkit-mask-image: radial-gradient(circle at 30% 40%, #000 60%, rgba(0,0,0,.82) 61%, #000 75%);
+          mask-image: radial-gradient(circle at 30% 40%, #000 60%, rgba(0,0,0,.82) 61%, #000 75%); }
+@keyframes np-slam { 0% { opacity: 0; transform: scale(3.2) rotate(-28deg); } 60% { opacity: 1; transform: scale(.92) rotate(-9deg); }
+  100% { opacity: 1; transform: scale(1) rotate(-11deg); } }
+
+/* Ticker */
+.np-ticker { display: flex; align-items: stretch; border: 2px solid var(--ink); margin: 24px 0 6px; overflow: hidden; background: var(--paper-3); }
+.np-ticker .lbl { flex: none; background: var(--red); color: #fff; font-family: var(--label); font-size: 16px; letter-spacing: 2px;
+  padding: 10px 14px; text-transform: uppercase; display: flex; align-items: center; gap: 8px; }
+.np-ticker .lbl i { width: 10px; height: 10px; border-radius: 50%; background: #fff; animation: np-blink 1s infinite; }
+@keyframes np-blink { 50% { opacity: .2; } }
+.np-ticker .track { overflow: hidden; flex: 1; display: flex; align-items: center; }
+.np-ticker .move { display: inline-flex; gap: 46px; white-space: nowrap; padding-left: 30px; font-size: 18px; font-weight: 600;
+  animation: np-scroll 38s linear infinite; }
+.np-ticker:hover .move { animation-play-state: paused; }
+@keyframes np-scroll { to { transform: translateX(-50%); } }
+
+/* Index: inside today's edition */
+.np-index-h { font-family: var(--label); font-size: 20px; letter-spacing: 3px; text-transform: uppercase; text-align: center;
+  border-top: 4px double var(--ink); border-bottom: 1.5px solid var(--ink); padding: 8px; margin: 26px 0 16px; }
+.np-index { display: grid; grid-template-columns: 1fr; gap: 0; }
+.np-index-item { padding: 12px 14px 14px; border-top: 1.5px solid var(--ink); cursor: pointer; display: grid; grid-template-columns: 110px 1fr; gap: 4px 16px;
+  transition: background .3s cubic-bezier(.22,1,.36,1), padding .3s cubic-bezier(.22,1,.36,1); }
+.np-index-item:first-child { border-top: none; }
+.np-index-item:hover { padding-left: 22px; }
+.np-index-item .np-index-page { grid-row: span 2; align-self: center; font-size: 17px; }
+.np-index-item:hover { background: rgba(185,28,28,.06); }
+.np-index-page { font-family: var(--label); font-size: 15px; letter-spacing: 2px; text-transform: uppercase; color: var(--red); }
+.np-index-title { font-family: var(--head); font-weight: 900; font-size: 30px; line-height: 1.1; margin: 4px 0 8px; }
+.np-index-desc { font-size: 18px; line-height: 1.5; color: var(--ink-2); }
+
+/* ---------- Buttons ---------- */
+.np-turn { font-family: var(--label) !important; font-size: 19px !important; letter-spacing: 1.5px !important; text-transform: uppercase;
+  min-height: 60px; border-radius: 3px !important; border: 2px solid var(--ink) !important; background: var(--paper-3) !important;
+  color: var(--ink) !important; box-shadow: 4px 4px 0 var(--ink) !important; transition: all .15s ease !important; }
+.np-turn:hover { background: var(--ink) !important; color: var(--paper) !important; transform: translate(-2px,-2px);
+  box-shadow: 6px 6px 0 var(--red) !important; }
+.np-go { font-family: var(--label) !important; font-size: 23px !important; letter-spacing: 2px !important; text-transform: uppercase;
+  min-height: 66px; border-radius: 3px !important; border: 2px solid var(--ink) !important; background: var(--ink) !important;
+  color: var(--paper) !important; box-shadow: 5px 5px 0 var(--red) !important; transition: all .15s ease !important; }
+.np-go:hover { transform: translate(-2px,-2px); box-shadow: 8px 8px 0 var(--red) !important; }
+.np-go:active { transform: translate(3px,3px); box-shadow: 1px 1px 0 var(--red) !important; }
+.np-clear { font-family: var(--label) !important; font-size: 18px !important; letter-spacing: 1.5px !important; text-transform: uppercase;
+  min-height: 66px; border-radius: 3px !important; border: 2px solid var(--ink) !important; background: transparent !important; color: var(--ink) !important; }
+.np-clip { font-family: var(--serif) !important; font-size: 18px !important; font-weight: 600 !important; text-align: left !important;
+  justify-content: flex-start !important; white-space: normal !important; line-height: 1.35 !important; min-height: 64px;
+  padding: 12px 16px !important; border-radius: 2px !important; border: 2px dashed var(--ink) !important;
+  background: var(--paper-3) !important; color: var(--ink) !important; transition: transform .15s ease, box-shadow .15s ease !important; }
+.np-clip:hover { transform: rotate(-1.2deg) translateY(-3px); box-shadow: 4px 6px 0 rgba(0,0,0,.18) !important; }
+.np-nav { gap: 8px !important; flex-wrap: wrap !important; margin: 4px 0 6px !important; }
+.np-nav-btn { font-family: var(--label) !important; font-size: 15px !important; letter-spacing: 1.2px !important; text-transform: uppercase;
+  border-radius: 2px !important; border: 1.5px solid var(--ink) !important; background: transparent !important; color: var(--ink) !important;
+  min-height: 44px; }
+.np-nav-btn:hover { background: rgba(26,23,20,.08) !important; }
+.np-nav-active { background: var(--ink) !important; color: var(--paper) !important; }
+
+/* Inputs on paper */
+.np-page textarea { font-family: var(--serif) !important; font-size: 22px !important; line-height: 1.55 !important;
+  background: var(--paper-3) !important; color: var(--ink) !important; border: 2px solid var(--ink) !important;
+  border-radius: 2px !important; padding: 14px 16px !important; }
+.np-page textarea:focus { box-shadow: 4px 4px 0 var(--red) !important; border-color: var(--ink) !important; }
+.np-page .label-wrap, .np-page .label-wrap span { font-family: var(--label) !important; font-size: 18px !important;
+  letter-spacing: 1.5px; text-transform: uppercase; color: var(--ink) !important; }
+
+/* ---------- Inner pages ---------- */
+.np-folio { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-family: var(--label); font-size: 14px;
+  letter-spacing: 1.5px; text-transform: uppercase; color: var(--ink-2); border-bottom: 1.5px solid var(--ink); padding-bottom: 6px; }
+.np-folio .g { font-family: var(--gothic); font-size: 24px; letter-spacing: 0; text-transform: none; color: var(--ink); }
+.np-section { font-family: var(--display); font-weight: 400; text-transform: uppercase; letter-spacing: .5px;
+  font-size: clamp(42px, 4.6vw, 76px); line-height: .95; margin: 16px 0 6px; }
+.np-section-deck { font-size: 20px; font-style: italic; color: var(--ink-2); margin: 0 0 14px; line-height: 1.5;
+  border-bottom: 4px double var(--ink); padding-bottom: 14px; }
+.np-step { font-family: var(--label); font-size: 18px; letter-spacing: 2px; text-transform: uppercase; color: var(--ink);
+  display: flex; align-items: center; gap: 10px; margin: 12px 0 4px; }
+.np-step .n { display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--red);
+  color: #fff; font-size: 16px; letter-spacing: 0; }
+.np-step-hint { font-size: 17px; color: var(--ink-3); margin: 0 0 6px 42px; font-style: italic; }
+
+/* Result article */
+.np-result { border-top: 4px double var(--ink); border-bottom: 1.5px solid var(--ink); padding: 18px 0 20px; margin-top: 18px;
+  animation: np-print .6s ease both; }
+@keyframes np-print { from { opacity: 0; clip-path: inset(0 0 100% 0); } to { opacity: 1; clip-path: inset(0 0 0 0); } }
+.np-kicker { font-family: var(--label); font-size: 16px; letter-spacing: 2.5px; text-transform: uppercase; color: var(--red); }
+.np-result-grid { display: grid; grid-template-columns: 1fr 260px; gap: 24px; align-items: center; }
+.np-claim { font-family: var(--head); font-weight: 900; font-size: clamp(26px, 3.4vw, 40px); line-height: 1.15; margin: 8px 0 12px; }
+.np-verdict-line { font-size: 21px; line-height: 1.55; margin: 0; }
+.np-stamp-wrap { display: grid; place-items: center; min-height: 190px; }
+.np-stamp.big { font-size: 38px; padding: 12px 22px; }
+.np-stamp.big .ic { display: block; font-size: 46px; line-height: 1; margin-bottom: 4px; }
+.np-meter-t { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: baseline; margin: 18px 0 8px;
+  font-family: var(--label); font-size: 17px; letter-spacing: 1.5px; text-transform: uppercase; }
+.np-meter-t b { font-family: var(--head); font-size: 30px; letter-spacing: 0; color: var(--vc); }
+.np-meter { position: relative; height: 22px; border: 2px solid var(--ink); background: var(--paper-3); }
+.np-meter > .fill { height: 100%; background-color: var(--vc);
+  background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.18) 0 6px, transparent 6px 12px);
+  transform-origin: left; animation: np-grow 1.1s cubic-bezier(.2,.8,.2,1) both .3s; }
+@keyframes np-grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+.np-meter > .tick { position: absolute; top: -9px; width: 4px; height: 36px; background: var(--ink); }
+.np-meter-note { font-size: 16px; font-style: italic; color: var(--ink-3); margin-top: 8px; }
+.np-facts { margin-top: 14px; font-family: var(--label); font-size: 15px; letter-spacing: 1.2px; text-transform: uppercase; color: var(--ink-2); }
+.np-facts b { color: var(--ink); }
+details.np-more { margin-top: 12px; }
+details.np-more summary { cursor: pointer; font-family: var(--label); font-size: 17px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--red); }
+.np-prob { display: grid; grid-template-columns: 200px 1fr 60px; gap: 12px; align-items: center; margin-top: 10px; font-size: 18px; }
+.np-prob .bar { height: 12px; border: 1.5px solid var(--ink); background: var(--paper-3); }
+.np-prob .bar > i { display: block; height: 100%; }
+.np-tr { font-size: 18px; line-height: 1.55; color: var(--ink-2); border-left: 4px solid var(--red); padding: 4px 0 4px 14px; margin-top: 8px; }
+
+/* Sources */
+.np-src-h { font-family: var(--label); font-size: 20px; letter-spacing: 3px; text-transform: uppercase; margin: 26px 0 4px; }
+.np-src-sub { font-style: italic; font-size: 17px; color: var(--ink-3); margin: 0 0 12px; }
+.np-srcs { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 0; border-top: 1.5px solid var(--ink); }
+.np-src { padding: 14px 18px 16px; border-left: 1.5px solid var(--ink); animation: np-print .6s ease both; }
+.np-src:first-child { border-left: none; padding-left: 0; }
+.np-src.main { background: rgba(185,28,28,.05); }
+.np-src-top { font-family: var(--label); font-size: 14px; letter-spacing: 1.3px; text-transform: uppercase; color: var(--ink-2); line-height: 1.6; }
+.np-src-top .m { color: #fff; background: var(--red); padding: 1px 8px; margin-right: 6px; }
+.np-src-num { font-family: var(--head); font-weight: 900; font-size: 22px; margin: 4px 0 4px; }
+.np-src-text { font-size: 19px; line-height: 1.62; margin: 6px 0; }
+.np-strength { font-family: var(--label); font-size: 14px; letter-spacing: 1.2px; text-transform: uppercase; color: var(--ink-2); }
+.np-strength i { display: inline-block; width: 12px; height: 12px; border: 1.5px solid var(--ink); margin-right: 3px; vertical-align: -1px; }
+.np-strength i.on { background: var(--ink); }
+
+/* Empty / waiting */
+.np-wait { border: 2px dashed var(--ink); padding: 22px; margin-top: 16px; text-align: center; background: var(--paper-3); }
+.np-wait .big { font-family: var(--head); font-weight: 900; font-size: 30px; }
+.np-wait p { font-size: 19px; color: var(--ink-2); margin: 6px 0 0; }
+
+/* World desk */
+.np-sum { display: grid; grid-template-columns: 1fr 1fr; gap: 0; border: 2px solid var(--ink); margin-top: 16px; }
+.np-sum > div { padding: 16px 20px; animation: np-print .6s ease both; }
+.np-sum > div + div { border-left: 2px solid var(--ink); }
+.np-sum .who { font-family: var(--label); font-size: 16px; letter-spacing: 2px; text-transform: uppercase; color: var(--ink-3); }
+.np-sum .big { font-family: var(--head); font-weight: 900; font-size: 36px; color: var(--sc); margin: 4px 0; }
+.np-sum .d { font-size: 17px; color: var(--ink-2); }
+.np-dispatches { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0; margin-top: 16px; border-top: 4px double var(--ink); }
+.np-dispatch { padding: 14px 16px 18px; border-bottom: 1.5px solid var(--ink); animation: np-print .6s ease both; }
+.np-dispatch:nth-child(odd) { border-right: 1.5px solid var(--ink); padding-left: 0; }
+.np-dispatch .from { font-family: var(--label); font-size: 14px; letter-spacing: 2px; text-transform: uppercase; color: var(--red); }
+.np-dispatch .city { font-family: var(--head); font-weight: 900; font-size: 26px; margin: 2px 0 8px; }
+.np-dispatch .txt { font-size: 18px; line-height: 1.55; min-height: 90px; }
+.np-dispatch .np-stamp { font-size: 19px; padding: 6px 10px; border-width: 4px; margin: 14px 0 10px; letter-spacing: 1.5px; }
+.np-dispatch .meta { font-size: 16px; color: var(--ink-2); line-height: 1.5; }
+
+/* Reader's guide */
+.np-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px 26px; margin-top: 8px; }
+.np-legend-row { display: grid; grid-template-columns: 150px 1fr; gap: 16px; align-items: center; padding: 10px 0; border-bottom: 1px solid #b8ab92; }
+.np-legend-row .np-stamp { font-size: 17px; padding: 6px 8px; border-width: 4px; letter-spacing: 1px; animation: none; transform: rotate(-6deg); }
+.np-legend-row h4 { font-family: var(--head); font-weight: 900; font-size: 22px; margin: 0; }
+.np-legend-row p { font-size: 18px; margin: 2px 0 0; color: var(--ink-2); line-height: 1.5; }
+.np-letters { column-count: 1; column-gap: 30px; column-rule: 1px solid #b8ab92; margin-top: 8px; }
+.np-letter { break-inside: avoid; margin-bottom: 18px; }
+.np-letter .q { font-family: var(--head); font-weight: 900; font-size: 21px; line-height: 1.3; }
+.np-letter .a { font-size: 18px; line-height: 1.6; color: var(--ink-2); margin-top: 6px; }
+.np-letter .a::first-letter { font-weight: 700; }
+
+.np-foot { text-align: center; font-family: var(--label); font-size: 14px; letter-spacing: 1.5px; text-transform: uppercase;
+  color: var(--ink-3); border-top: 1.5px solid var(--ink); padding-top: 10px; margin-top: 18px; }
+
+
+/* ---------- Vintage keepsake modules (boxes, bars, leaders) ---------- */
+.np-seal { border: 2px solid var(--ink); border-radius: 10px; padding: 8px 6px; text-align: center; font-family: var(--label);
+  text-transform: uppercase; letter-spacing: 1.5px; font-size: 14px; line-height: 1.2; }
+.np-seal .crest { width: 38px; height: 38px; margin: 0 auto 4px; border-radius: 50%; border: 2px solid var(--ink);
+  display: grid; place-items: center; font-size: 20px; font-weight: 700; }
+.np-seal small { display: block; font-family: var(--bask); font-style: italic; text-transform: none; letter-spacing: 0; font-size: 13px; }
+.np-ear { border-radius: 10px; text-transform: none; letter-spacing: 0; font-family: var(--serif); font-size: 14px; }
+.np-ear .t { display: block; font-family: var(--display); font-size: 18px; letter-spacing: 1.5px; text-transform: uppercase;
+  border-bottom: 1.5px solid var(--ink); margin-bottom: 4px; }
+.np-sub { font-family: var(--bask); font-style: italic; font-weight: 700; font-size: clamp(20px, 2vw, 32px); text-align: center;
+  margin: 0 0 14px; padding-bottom: 12px; border-bottom: 4px double var(--ink); }
+.np-front-grid { display: grid; grid-template-columns: 1.05fr 1fr .9fr; gap: 0; }
+.np-col { padding: 0 16px; border-left: 1.5px solid var(--ink); display: flex; flex-direction: column; gap: 14px; }
+.np-col:first-child { padding-left: 0; border-left: none; } .np-col:last-child { padding-right: 0; }
+.np-kick-h { font-family: var(--bask); font-weight: 700; font-style: italic; font-size: 28px; line-height: 1; }
+.np-news p { font-size: 18px; line-height: 1.5; margin: 0 0 10px; text-align: justify; }
+.np-tagrow { display: flex; align-items: stretch; border: 2px solid var(--ink); margin-top: auto; }
+.np-tag { background: var(--ink); color: var(--paper); font-family: var(--display); letter-spacing: 1.5px; text-transform: uppercase;
+  font-size: 15px; padding: 5px 10px; }
+.np-tag-val { font-family: var(--bask); font-style: italic; font-size: 16px; padding: 5px 10px; }
+.np-photo { border: 2px solid var(--ink); padding: 8px; background: rgba(255,250,235,.3); }
+.np-photo-in { position: relative; min-height: 230px; padding: 16px; background:
+  repeating-linear-gradient(45deg, rgba(26,23,20,.05) 0 2px, transparent 2px 6px), linear-gradient(160deg, #d9c7a0, #c8b287);
+  border: 1px solid var(--ink); filter: sepia(.3); }
+.np-photo-in .np-exhibit-claim { font-size: 21px; margin: 0 0 12px; }
+.np-photo-in .np-stamp { position: absolute; right: 14px; bottom: 16px; animation-delay: 1.1s; }
+.np-photo-cap { text-align: center; padding-top: 8px; line-height: 1.3; }
+.np-photo-cap small { display: block; font-family: var(--display); letter-spacing: 1.5px; text-transform: uppercase; font-size: 14px; }
+.np-photo-cap b { display: block; font-family: var(--bask); font-size: 21px; }
+.np-photo-cap span { font-family: var(--display); letter-spacing: 2px; text-transform: uppercase; font-size: 15px; }
+.np-box { border: 2px solid var(--ink); border-radius: 12px; padding: 0 14px 12px; background: rgba(255,250,235,.22); overflow: hidden; }
+.np-box-h { background: var(--ink); color: var(--paper); font-family: var(--display); font-size: 22px; letter-spacing: 2px;
+  text-transform: uppercase; text-align: center; padding: 6px 8px; margin: 0 -14px 10px; text-shadow: none !important; }
+.np-box-dark { background: var(--ink); color: var(--paper); display: flex; align-items: center; gap: 12px; padding: 12px 16px;
+  font-family: var(--display); font-size: 20px; letter-spacing: 1.5px; text-transform: uppercase; line-height: 1.1; }
+.np-box-dark * { text-shadow: none !important; }
+.np-big-num { font-size: 64px; line-height: .9; color: #f3c969; }
+.np-langs-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.np-langs-list li { display: flex; align-items: center; gap: 10px; border-bottom: 1px dashed var(--ink); padding-bottom: 6px; }
+.np-langs-list li:last-child { border-bottom: none; }
+.np-langs-list .ic { width: 34px; height: 34px; flex: none; border: 2px solid var(--ink); border-radius: 50%; display: grid; place-items: center; font-size: 16px; }
+.np-langs-list b { display: block; font-size: 20px; } .np-langs-list small { font-size: 14px; color: var(--ink-3); font-style: italic; }
+.np-right-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
+.np-dots { list-style: none; padding: 0; margin: 0; }
+.np-dots li { display: flex; align-items: baseline; gap: 6px; font-size: 18px; font-weight: 600; padding: 5px 0; }
+.np-dots .lead { flex: 1; border-bottom: 2.5px dotted var(--ink); transform: translateY(-5px); }
+.np-dots b { font-size: 22px; }
+.np-steps { margin: 0; padding-left: 26px; } .np-steps li { margin-bottom: 8px; font-size: 18px; }
+.np-steps li::marker { font-family: var(--display); font-size: 20px; }
+.np-steps b { display: block; font-family: var(--bask); } .np-steps small { font-size: 16px; color: var(--ink-3); font-style: italic; }
+.np-big-h { font-family: var(--display); font-size: clamp(40px, 4.2vw, 68px); text-transform: uppercase; line-height: 1;
+  letter-spacing: .5px; margin: 20px 0 6px; padding-bottom: 6px; border-bottom: 4px double var(--ink); }
+.np-index-title { font-family: var(--bask) !important; }
+.np-cheers { margin-top: 18px; background: var(--ink); color: var(--paper); font-family: var(--bask); font-style: italic; font-weight: 700;
+  font-size: 19px; text-align: center; padding: 10px 12px; text-shadow: none !important; }
+.np-box-h, .np-tag, .np-cheers, .np-box-dark { text-shadow: none !important; }
+@media (max-width: 1250px) { .np-front-grid { grid-template-columns: 1fr 1fr; } .np-front-grid .np-col:last-child { grid-column: span 2;
+  border-left: none; padding: 14px 0 0; border-top: 1.5px solid var(--ink); } .np-right-grid { grid-template-columns: 1fr; } }
+@media (max-width: 900px) { .np-front-grid { grid-template-columns: 1fr; } .np-col { border-left: none; padding: 12px 0 0;
+  border-top: 1.5px solid var(--ink); } .np-front-grid .np-col:last-child { grid-column: auto; } }
+
+/* ---------- Every page is exactly the same size (a fixed sheet); long content scrolls inside it ---------- */
+.np-spread { height: calc(100vh - 58px) !important; min-height: 620px; max-height: 1100px; }
+.np-page { height: 100% !important; max-height: 100% !important; overflow-y: auto !important; overflow-x: hidden !important;
+  scrollbar-width: thin; scrollbar-color: #7a6a52 transparent; overscroll-behavior: contain; }
+.np-page::-webkit-scrollbar { width: 8px; } .np-page::-webkit-scrollbar-thumb { background: #7a6a52; border-radius: 8px; }
+.np-face > .np-clone, .np-under > .np-clone { height: 100% !important; overflow: hidden !important; }
+.np-left > div, .np-right > div { flex: none !important; }
+
+/* ---------- Layout fixes ---------- */
+/* Gradio columns wrap overflowing children into extra columns when height is fixed: force one straight column */
+.np-page { flex-direction: column !important; flex-wrap: nowrap !important; justify-content: flex-start !important; }
+.np-page > * { flex: 0 0 auto !important; width: 100% !important; max-width: 100% !important; }
+.np-page .np-turn { min-height: 60px !important; max-height: 72px !important; }
+/* white-on-black elements must beat Gradio's prose colour */
+.np-box-h, .np-box-dark, .np-box-dark *, .np-tag, .np-cheers, .np-ticker .lbl, .np-chip.main, .np-src-top .m,
+.np-step .n, .np-nav-active { color: #f3e9d2 !important; }
+.np-big-num { color: #f3c969 !important; }
+/* headline sizes must beat Gradio's prose h1/h2 */
+.np .np-h1 { font-family: var(--display) !important; font-size: clamp(64px, 6.6vw, 118px) !important; line-height: .92 !important;
+  font-weight: 400 !important; text-transform: uppercase; margin: 14px 0 6px !important; }
+.np .np-claim { font-size: clamp(26px, 2.6vw, 38px) !important; line-height: 1.15 !important; font-weight: 900 !important; }
+.np-mast { font-size: clamp(38px, 3.6vw, 66px) !important; }
+.np-ears { grid-template-columns: 128px 1fr 128px !important; gap: 12px !important; }
+.np-ear { font-size: 13px !important; padding: 6px 8px !important; }
+.np-ear .t { font-size: 16px !important; }
+.np-front-grid { grid-template-columns: 1.1fr 1fr !important; }
+.np-front-grid .np-col:last-child { grid-column: auto !important; border-top: none !important; border-left: 1.5px solid var(--ink) !important;
+  padding: 0 0 0 16px !important; }
+.np-news p { text-align: left !important; hyphens: none; }
+.np-under-row { display: grid; grid-template-columns: 1.4fr 1fr; gap: 14px; margin-top: 16px; padding-top: 14px; border-top: 4px double var(--ink); }
+.np-under-row .np-langs-list { grid-template-columns: 1fr 1fr; }
+.np-photo-in { min-height: 250px; }
+.np-stamp.mid { font-size: 24px; padding: 8px 14px; border-width: 5px; }
+.np-stamp.mid .ic { display: block; font-size: 30px; line-height: 1; }
+.np-photo-in .np-stamp { right: 10px; bottom: 12px; }
+.np-nav-btn { font-size: 14px !important; padding: 6px 10px !important; min-width: 0 !important; }
+.np-page textarea::placeholder { color: #6b5f4f !important; opacity: 1; }
+@media (max-width: 1100px) { .np-front-grid, .np-under-row, .np-under-row .np-langs-list { grid-template-columns: 1fr !important; }
+  .np-front-grid .np-col:last-child { border-left: none !important; padding: 14px 0 0 !important; border-top: 1.5px solid var(--ink) !important; } }
+
+/* ---------- Curved newsprint leaf (chained strips) ---------- */
+.np-strip { position: absolute; transform-style: preserve-3d; will-change: transform; }
+.np-strip > .np-face { box-shadow: none !important; }
+.np-strip > .np-face > .np-clone { border-radius: 0 !important; box-shadow: none !important; }
+.np-strip > .np-face > .np-shade { background: rgba(28,16,6,1); }
+.np-strip > .np-face.np-back > .np-shade { background: rgba(28,16,6,1); }
+
+/* ---------- The folded cover (single page on the desk) ---------- */
+#pv-spread-cover { justify-content: center !important; box-shadow: none !important; background: transparent !important; }
+#pv-spread-cover::after { display: none !important; }
+.np-coverpage { flex: 0 0 50% !important; width: 50% !important; max-width: 50% !important; border-radius: 3px 4px 4px 3px !important;
+  background-image: var(--np-noise), var(--np-fibre), var(--np-mottle), var(--np-crease), var(--np-aging),
+    linear-gradient(90deg, rgba(30,20,10,.30) 0%, rgba(60,40,20,.10) 2.5%, transparent 7%) !important;
+  background-size: 240px 240px, 420px 420px, 600px 600px, 100% 100%, 100% 100%, 100% 100% !important;
+  box-shadow: -3px 0 0 #cdbd99, 2px 2px 0 #e6d9bd, 4px 4px 0 #d6c7a5, 6px 6px 0 #c6b58f, 0 40px 90px rgba(0,0,0,.7) !important; }
+.np-coverpage::before { content: ''; position: absolute; right: 0; bottom: 0; width: 60px; height: 60px; pointer-events: none;
+  background: linear-gradient(315deg, #2a201a 0 48%, #e2d3b2 50%, #f3ead6 70%, #d9c9a6 100%);
+  box-shadow: -4px -4px 10px rgba(0,0,0,.15); animation: np-peel 3.2s cubic-bezier(.22,1,.36,1) infinite; z-index: 3; }
+.np-opening { box-shadow: none !important; }
+.np-opening::after { display: none !important; }
+.np-opening .np-left { visibility: hidden !important; }
+.np-opening .np-right { opacity: var(--np-open, 0); }
+.np-cover-h { font-family: var(--display); font-size: clamp(64px, 7.4vw, 132px); line-height: .9; text-align: center; text-transform: uppercase;
+  margin: 14px 0 4px; animation: np-drop .8s cubic-bezier(.22,1,.36,1) both .2s; }
+.np-cover-row { display: grid; grid-template-columns: 1.35fr 1fr; gap: 18px; align-items: center; margin-top: 8px; }
+.np-cover-list { list-style: none; margin: 0; padding: 0; }
+.np-cover-list li { display: flex; align-items: baseline; gap: 8px; padding: 8px 0; font-size: 19px; font-weight: 700; cursor: pointer;
+  border-bottom: 1px dashed rgba(26,23,20,.4); transition: padding .3s cubic-bezier(.22,1,.36,1), color .2s ease; }
+.np-cover-list li:last-child { border-bottom: none; }
+.np-cover-list li:hover { padding-left: 10px; color: var(--red); }
+.np-cover-list li .lead { flex: 1; border-bottom: 2.5px dotted var(--ink); transform: translateY(-5px); }
+.np-cover-list li small { font-family: var(--label); font-size: 15px; letter-spacing: 1px; }
+.np-cover-stamp { display: grid; place-items: center; text-align: center; gap: 12px; }
+.np-cover-stamp .np-stamp { font-size: 34px; animation-delay: .9s; }
+.np-cover-stamp p { font-family: var(--bask); font-style: italic; font-size: 17px; margin: 0; line-height: 1.5; }
+
+/* ---------- Side rails: tiny newspapers drifting down the desk ---------- */
+:root { --rail: clamp(150px, 13vw, 210px); }
+.np-rail { position: fixed; top: 0; bottom: 0; width: var(--rail); overflow: hidden; z-index: 0;
+  -webkit-mask-image: linear-gradient(transparent 0, #000 8%, #000 92%, transparent 100%);
+          mask-image: linear-gradient(transparent 0, #000 8%, #000 92%, transparent 100%); }
+.np-rail.left { left: 0; } .np-rail.right { right: 0; }
+.np-rail-track { padding: 0 16px; animation: np-rail-down 80s linear infinite; will-change: transform; }
+.np-rail.right .np-rail-track { animation-duration: 96s; animation-delay: -40s; }
+.np-rail:hover .np-rail-track { animation-play-state: paused; }
+@keyframes np-rail-down { from { transform: translateY(-50%); } to { transform: translateY(0); } }
+.np-mini { position: relative; margin-bottom: 30px; padding: 9px 11px 11px; color: var(--ink); border-radius: 2px;
+  background-color: var(--paper); background-image: var(--np-noise), var(--np-aging); background-size: 240px 240px, 100% 100%;
+  box-shadow: 0 1px 0 #d6c7a5, 0 2px 0 #c6b58f, 0 14px 26px rgba(0,0,0,.55); transform: rotate(var(--tilt, -2deg));
+  transition: transform .5s cubic-bezier(.22,1,.36,1); }
+.np-mini:hover { transform: rotate(0deg) scale(1.07); z-index: 2; }
+.np-mini .m { font-family: var(--gothic); font-size: 15px; text-align: center; line-height: 1.1; padding-bottom: 3px; border-bottom: 3px double var(--ink); }
+.np-mini .d { display: flex; justify-content: space-between; font-family: var(--label); font-size: 9px; letter-spacing: 1px;
+  text-transform: uppercase; border-bottom: 1px solid var(--ink); padding: 2px 0; margin-bottom: 6px; }
+.np-mini .h { font-family: var(--display); font-size: 19px; line-height: 1.05; text-transform: uppercase; }
+.np-mini .h[dir=rtl] { font-family: 'Noto Naskh Arabic', var(--display); font-weight: 700; text-transform: none; }
+.np-mini .np-stamp { font-size: 13px; padding: 3px 7px; border-width: 3px; letter-spacing: 1px; margin: 8px 0 5px; animation: none;
+  transform: rotate(-7deg); }
+.np-mini .t { font-size: 13px; line-height: 1.35; font-style: italic; color: var(--ink-2); }
+.np-mini .lines { height: 22px; margin-top: 7px; background: repeating-linear-gradient(180deg, rgba(26,23,20,.32) 0 1px, transparent 1px 4px); }
+.gradio-container { position: relative; z-index: 1; }
+@media (min-width: 1100px) {
+  .gradio-container { padding-left: calc(var(--rail) + 14px) !important; padding-right: calc(var(--rail) + 14px) !important; }
+  .np-arrow.prev { left: calc(var(--rail) - 30px); } .np-arrow.next { right: calc(var(--rail) - 30px); }
+}
+@media (max-width: 1099px) { .np-rail { display: none; } }
+@media (max-width: 900px) { .np-coverpage { flex-basis: 100% !important; width: 100% !important; max-width: 100% !important; }
+  .np-cover-row { grid-template-columns: 1fr; } }
+
+.np-photo-svg { position: relative; border: 1px solid var(--ink); line-height: 0; filter: sepia(.25) contrast(1.05); }
+.np-photo-svg svg { width: 100%; height: auto; display: block; }
+.np-photo-svg .np-stamp { position: absolute; right: 10px; bottom: 10px; line-height: 1.05; }
+.np-photo-cap b { font-size: 18px !important; }
+
+/* ---------- Fit fixes ---------- */
+.np-spread { height: calc(100vh - 96px) !important; }
+.np-cover-mast { font-size: clamp(40px, 3.9vw, 70px) !important; }
+.np-coverpage .np-cover-h { font-size: clamp(56px, 6vw, 104px); }
+.np-coverpage .np-cover-row { grid-template-columns: 1fr !important; gap: 14px; }
+.np-coverpage .np-photo-cap b { font-size: 17px !important; }
+.np-result-grid { grid-template-columns: 1fr !important; gap: 6px !important; }
+.np .np-claim { font-size: clamp(24px, 2.1vw, 32px) !important; }
+.np-stamp-wrap { min-height: 0 !important; justify-items: end; margin: -4px 8px 0 0; }
+.np-stamp.big { font-size: 28px !important; }
+.np-stamp.big .ic { font-size: 34px !important; }
+.np-go { font-size: 20px !important; }
+.np-nav-btn { font-size: 13px !important; }
+
+footer, .footer { display: none !important; }
+.np-hint { top: 16px; bottom: auto !important; font-size: 15px; padding: 8px 18px; }
+.np-hint.gone { transform: translate(-50%, -30px) !important; }
+.np-coverpage .np-photo-svg svg { height: 165px; }
+.np-coverpage .np-sub { font-size: clamp(18px, 1.6vw, 26px); }
+.np-go { white-space: nowrap !important; }
+
+/* ---------- No scrolling: pages fit their sheet ---------- */
+.np-page { overflow: hidden !important; }
+.np-page > * { zoom: var(--fit, 1); }
+.np-src-text { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.np-tr { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.np-meter-note { display: none; }
+.np-srcs { grid-template-columns: 1fr !important; }
+.np-src { border-left: none !important; padding-left: 0 !important; border-bottom: 1px solid #b8ab92; }
+
+/* ---------- Compact pages that fit at (nearly) full size ---------- */
+.np-page { padding: 24px 32px 26px !important; }
+.np-section { font-size: clamp(34px, 3.1vw, 54px) !important; margin: 10px 0 2px !important; }
+.np-section-deck { font-size: 18px !important; margin: 0 0 8px !important; padding-bottom: 8px !important; }
+.np-step { margin: 8px 0 4px !important; font-size: 16px !important; }
+.np-step-hint { display: none; }
+.np-clip { min-height: 46px !important; font-size: 16px !important; padding: 8px 12px !important; }
+.np-go, .np-clear { min-height: 54px !important; }
+.np-turn { min-height: 46px !important; font-size: 16px !important; }
+.np-result { padding: 12px 0 12px !important; margin-top: 10px !important; }
+.np-result-grid { grid-template-columns: 1fr auto !important; gap: 14px !important; align-items: center !important; }
+.np-stamp-wrap { margin: 0 !important; }
+.np-meter-t { margin: 10px 0 6px !important; }
+.np-facts { margin-top: 8px !important; font-size: 13px !important; }
+.np-src-h { margin: 14px 0 4px !important; font-size: 18px !important; }
+.np-src { padding: 8px 0 !important; border-bottom: none !important; }
+.np-sum .big { font-size: 26px !important; } .np-sum > div { padding: 10px 14px !important; }
+.np-dispatch { padding: 10px 12px 12px !important; }
+.np-dispatch .city { font-size: 20px !important; margin: 0 0 4px !important; }
+.np-dispatch .txt { font-size: 16px !important; min-height: 0 !important; display: -webkit-box; -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical; overflow: hidden; }
+.np-dispatch .np-stamp { margin: 8px 0 6px !important; }
+.np-legend-row { padding: 6px 0 !important; grid-template-columns: 140px 1fr !important; }
+.np-legend-row h4 { font-size: 19px !important; } .np-legend-row p { font-size: 16px !important; }
+.np-letter { margin-bottom: 12px !important; }
+.np-coverpage .np-cover-h { font-size: clamp(50px, 5vw, 92px) !important; margin: 8px 0 2px !important; }
+.np-coverpage .np-photo-svg svg { height: 135px !important; }
+.np-coverpage .np-sub { margin-bottom: 10px !important; padding-bottom: 8px !important; }
+.np-cover-list li { padding: 6px 0 !important; font-size: 18px !important; }
+
+/* ---------- Side rails as a pile of old folded newspapers ---------- */
+.np-rail { overflow: visible !important; }
+.np-rail.left { left: -18px !important; } .np-rail.right { right: -18px !important; }
+.np-rail-track { padding: 0 10px !important; animation-duration: 150s !important; }
+.np-rail.right .np-rail-track { animation-duration: 175s !important; animation-delay: -70s !important; }
+.np-mini { margin-bottom: -46px !important; padding: 12px 14px 16px !important; width: calc(100% + 26px);
+  transform: translateX(var(--shift, 0)) rotate(var(--tilt, -4deg)) !important;
+  background-image: var(--np-noise),
+    linear-gradient(90deg, transparent 49%, rgba(60,40,20,.16) 50%, rgba(255,250,235,.35) 51%, transparent 53%),
+    linear-gradient(180deg, rgba(255,250,235,.25), transparent 40%, rgba(120,80,30,.18)),
+    var(--np-aging) !important;
+  background-size: 240px 240px, 100% 100%, 100% 100%, 100% 100% !important;
+  box-shadow: 0 1px 0 #cdbd99, 0 3px 0 #bfae88, 0 18px 30px rgba(0,0,0,.6), 0 2px 6px rgba(0,0,0,.35) !important;
+  filter: sepia(.12) brightness(.97); }
+.np-mini:nth-child(3n) { filter: sepia(.28) brightness(.9); }
+.np-mini:nth-child(4n+1) { filter: sepia(.18) brightness(.94); }
+.np-mini:hover { transform: translateX(var(--shift, 0)) rotate(0deg) scale(1.06) !important; z-index: 20 !important; filter: none; }
+.np-mini .lines { height: 34px !important; }
+
+/* printed-paper icons instead of emoji */
+.np-hint .hand { font-size: 22px; line-height: 1; vertical-align: -2px; font-family: 'Source Serif 4', Georgia, serif; }
+.np-clip { padding-left: 40px !important; position: relative; }
+.np-clip::before { content: ''; position: absolute; left: 12px; top: 50%; width: 18px; height: 18px; transform: translateY(-50%) rotate(-90deg);
+  background: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231a1714' stroke-width='2' stroke-linecap='round'><circle cx='6' cy='6' r='3'/><circle cx='6' cy='18' r='3'/><path d='M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12'/></svg>") no-repeat center / contain; opacity: .85; }
+.np-wait .big::before { content: '❦'; display: block; font-size: 28px; color: var(--red); margin-bottom: 2px; }
+
+/* ---------- Translation Desk ---------- */
+.np-radio, .np-radio > div { background: transparent !important; border: none !important; padding: 0 !important; }
+.np-radio .wrap { gap: 8px !important; }
+.np-radio label { font-family: var(--serif) !important; font-size: 17px !important; font-weight: 600 !important; color: var(--ink) !important;
+  background: var(--paper-3) !important; border: 2px solid var(--ink) !important; border-radius: 3px !important; padding: 7px 12px !important;
+  box-shadow: 2px 2px 0 var(--ink); transition: transform .2s cubic-bezier(.22,1,.36,1), box-shadow .2s ease; cursor: pointer; }
+.np-radio label:hover { transform: translate(-1px,-1px); box-shadow: 3px 3px 0 var(--red); }
+.np-radio label.selected, .np-radio label:has(input:checked) { background: var(--ink) !important; color: var(--paper) !important; box-shadow: 2px 2px 0 var(--red); }
+.np-radio label.selected *, .np-radio label:has(input:checked) * { color: var(--paper) !important; }
+.np-radio input[type=radio] { accent-color: var(--red); }
+.np-tr-out { font-family: var(--head); font-weight: 700; font-size: clamp(24px, 2.2vw, 34px); line-height: 1.3; margin: 10px 0 14px;
+  padding: 14px 18px; border-left: 6px solid var(--red); background: rgba(255,250,235,.35); }
+.np-tr-orig { font-size: 17px; line-height: 1.5; color: var(--ink-2); }
+
+.np-radio, .np-radio * { background-color: transparent !important; box-shadow: none; }
+.np-radio label { background-color: var(--paper-3) !important; box-shadow: 2px 2px 0 var(--ink) !important; }
+.np-radio label.selected, .np-radio label:has(input:checked) { background-color: var(--ink) !important; box-shadow: 2px 2px 0 var(--red) !important; }
+.np-radio input[type=radio] { display: none !important; }
+
+/* ---------- Opening ceremony: rolled paper + red ribbon ---------- */
+body:not(.pv-cover-shown) .np-coverpage { clip-path: inset(0 0 100% 0); }
+body:not(.pv-ready) .np-mini { opacity: 0; }
+body:not(.pv-ready) .np-hint { opacity: 0; }
+.np-intro { position: fixed; inset: 0; z-index: 90; pointer-events: none; }
+.np-intro-caption { position: absolute; left: 50%; bottom: 16%; transform: translateX(-50%); font-family: 'UnifrakturMaguntia', serif;
+  font-size: 34px; color: #f3e9d2; text-shadow: 0 2px 12px rgba(0,0,0,.6); white-space: nowrap; opacity: 0; }
+.np-roll { position: absolute; filter: drop-shadow(0 26px 30px rgba(0,0,0,.6)); transform-origin: center; }
+.np-roll-body { position: absolute; inset: 0; border-radius: 999px; overflow: hidden; display: grid; place-items: center;
+  background-image: var(--np-noise),
+    linear-gradient(180deg, #6d5d42 0%, #b9a782 10%, #ecdfc1 26%, #fbf4e1 38%, #ecdfc1 52%, #cdbb93 72%, #9b8862 88%, #5e4f37 100%);
+  background-size: 240px 240px, 100% 100%; }
+.np-roll-body span { font-family: 'UnifrakturMaguntia', serif; font-size: clamp(22px, 2.4vw, 38px); color: rgba(26,23,20,.78);
+  transform: scaleY(.82); letter-spacing: .5px; }
+.np-roll-body::after { content: ''; position: absolute; inset: 0;
+  background: repeating-linear-gradient(90deg, transparent 0 22px, rgba(60,40,20,.05) 22px 23px); }
+.np-roll-end { position: absolute; top: 0; bottom: 0; width: 34%; max-width: 70px; border-radius: 50%;
+  background: repeating-radial-gradient(circle at 50% 50%, #e9dcbf 0 3px, #b6a37c 3px 4px, #efe3c8 4px 7px);
+  box-shadow: inset 0 0 10px rgba(0,0,0,.35); }
+.np-roll-end.l { left: -6px; transform: scaleX(.32); transform-origin: left; }
+.np-roll-end.r { right: -6px; transform: scaleX(.32); transform-origin: right; }
+.np-ribbon { position: absolute; left: 50%; top: 0; bottom: 0; width: 0; }
+.np-ribbon .band { position: absolute; left: -17px; top: -4px; bottom: -4px; width: 34px; border-radius: 6px;
+  background: linear-gradient(90deg, #6f0d0d, #b71c1c 25%, #e53935 50%, #b71c1c 75%, #6f0d0d); box-shadow: 0 0 6px rgba(0,0,0,.35); }
+.np-ribbon .loop { position: absolute; top: -46px; width: 58px; height: 46px; border: 12px solid #c62828; border-radius: 50% 50% 46% 46%;
+  box-shadow: inset 0 0 0 2px rgba(0,0,0,.15), 0 4px 8px rgba(0,0,0,.3); }
+.np-ribbon .loop.l { right: 2px; transform: rotate(-35deg); transform-origin: right bottom; }
+.np-ribbon .loop.r { left: 2px; transform: rotate(35deg); transform-origin: left bottom; }
+.np-ribbon .tail { position: absolute; top: -6px; width: 22px; height: 70px;
+  background: linear-gradient(90deg, #8e1414, #d32f2f 50%, #8e1414); clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 82%, 0 100%); }
+.np-ribbon .tail.l { right: 0; transform: rotate(18deg); transform-origin: top right; }
+.np-ribbon .tail.r { left: 0; transform: rotate(-18deg); transform-origin: top left; }
+.np-ribbon .knot { position: absolute; left: -16px; top: -18px; width: 32px; height: 30px; border-radius: 9px;
+  background: radial-gradient(circle at 40% 35%, #ef5350, #b71c1c 70%); box-shadow: 0 3px 6px rgba(0,0,0,.4); }
+
+/* while papers are thrown they fly above everything and are never clipped */
+body.pv-throwing .np-rail { z-index: 95 !important; -webkit-mask-image: none !important; mask-image: none !important; overflow: visible !important; }
+body.pv-throwing .gradio-container { z-index: auto !important; }
+
+/* ---------- Plan-aligned pieces: evidence scores, stress test markers ---------- */
+.np-stamp-plain { text-align: center; font-family: var(--bask); font-style: italic; font-weight: 700; font-size: 16px; margin-top: 8px; }
+.np-stamp-wrap { display: flex !important; flex-direction: column; align-items: center; }
+.np-src { padding: 6px 0 8px !important; border-bottom: 1px dashed rgba(26,23,20,.35) !important; }
+.np-src:last-child { border-bottom: none !important; }
+.np-src-top { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+.np-sim { margin-left: auto; font-family: var(--label); letter-spacing: 1px; }
+.np-src-text { font-size: 16px !important; line-height: 1.5 !important; -webkit-line-clamp: 2 !important; margin: 3px 0 !important; }
+.np-tr { font-size: 15px !important; -webkit-line-clamp: 1 !important; margin-top: 2px !important; padding: 2px 0 2px 10px !important; }
+.np-vs { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 15px; flex-wrap: wrap; }
+.np-vs .who { font-family: var(--label); font-size: 12px; letter-spacing: 1.2px; text-transform: uppercase; width: 76px; color: var(--ink-3); }
+.np-vs .np-stamp { margin: 0 !important; }
+.np-vs.base b { font-family: var(--bask); }
+.np-ok, .np-flip, .np-ref { font-family: var(--label); font-size: 12px; letter-spacing: 1px; text-transform: uppercase; padding: 2px 6px; border-radius: 3px; }
+.np-ok { color: #166534; border: 1.5px solid #166534; } .np-flip { color: #fff; background: #b91c1c; }
+.np-ref { color: var(--ink-3); border: 1.5px dashed var(--ink-3); }
+.np-sum .d b { font-family: var(--label); letter-spacing: 1px; }
+
+/* ---------- Folded newspaper bundle (intro) ---------- */
+.np-fold { position: absolute; filter: drop-shadow(0 26px 30px rgba(0,0,0,.6)); }
+.np-flap { position: absolute; left: 0; right: 0; height: 50%; overflow: hidden; backface-visibility: hidden;
+  background-color: var(--paper); background-image: var(--np-noise), var(--np-aging); background-size: 240px 240px, 100% 100%; }
+.np-flap.top { top: 0; transform-origin: 50% 100%; border-radius: 3px 3px 0 0;
+  box-shadow: inset 0 -14px 18px -10px rgba(60,40,20,.45); display: flex; flex-direction: column; justify-content: flex-end; padding: 0 22px 10px; }
+.np-flap.bot { bottom: 0; transform-origin: 50% 0%; border-radius: 0 0 3px 3px;
+  box-shadow: inset 0 14px 18px -10px rgba(60,40,20,.45), 0 4px 0 #d6c7a5, 0 7px 0 #c6b58f; padding: 14px 22px; }
+.np-flap .mast { font-family: 'UnifrakturMaguntia', serif; font-size: clamp(26px, 2.6vw, 44px); text-align: center; color: var(--ink); line-height: 1; }
+.np-flap .rule { border-top: 4px double var(--ink); margin-top: 6px; }
+.np-flap .lines { height: 100%; background: repeating-linear-gradient(180deg, rgba(26,23,20,.28) 0 2px, transparent 2px 9px); opacity: .7; }
+
+/* no curled page corners anywhere (they covered text) */
+.np-spread::after, .np-coverpage::before { display: none !important; content: none !important; }
+/* one-line folios */
+.np-folio span:last-child { display: none; }
+
+.np-nav { flex-wrap: nowrap !important; gap: 5px !important; }
+.np-nav-btn { padding: 6px 4px !important; font-size: 13px !important; letter-spacing: .6px !important; white-space: nowrap !important; }
+@media (max-width: 1250px) { .np-cols, .np-letters { column-count: 1; } .np-result-grid { grid-template-columns: 1fr; } }
+@media (max-width: 900px) {
+  .gradio-container { padding-left: 10px !important; padding-right: 10px !important; }
+  .np-spread { flex-direction: column !important; height: auto !important; max-height: none !important; }
+  .np-page { height: auto !important; max-height: none !important; overflow: visible !important; }
+  .np-page > * { zoom: 1 !important; }
+  .np-page { padding: 20px 18px 26px !important; border-radius: 4px !important; background-image: none !important; }
+  .np-spread::after { display: none; }
+  .np-arrow { width: 44px; padding: 10px 0; } .np-arrow .txt { display: none; }
+  .np-hint { font-size: 14px; white-space: normal; width: 86vw; text-align: center; }
+  .np-ears { grid-template-columns: 1fr; } .np-ear { display: none; }
+  .np-lead-grid, .np-result-grid, .np-index, .np-sum, .np-dispatches { grid-template-columns: 1fr; }
+  .np-cols, .np-letters { column-count: 1; }
+  .np-index-item, .np-dispatch, .np-src { border-left: none !important; padding-left: 0; border-top: 1.5px solid var(--ink); }
+  .np-sum > div + div { border-left: none; border-top: 2px solid var(--ink); }
+  .np-prob { grid-template-columns: 130px 1fr 52px; }
+}
+"""
+
+# Plain-language verdict wording (works for every age group).
 VERDICT_ICON = {"Supports": "✓", "Refutes": "✗", "Not Enough Info": "?", ABSTAIN_LABEL: "~", NO_EVIDENCE_LABEL: "∅"}
-VERDICT_SHORT = {ABSTAIN_LABEL: "UNVERIFIED", NO_EVIDENCE_LABEL: "NO EVIDENCE FOUND"}
-SOURCE_NAMES = {"curated_kb": "Fact KB", "xnli": "XNLI corpus"}
+VERDICT_WORD = {   # official labels from the project plan (printed on the stamps)
+    "Supports": "SUPPORTS",
+    "Refutes": "REFUTES",
+    "Not Enough Info": "NOT ENOUGH INFO",
+    ABSTAIN_LABEL: "UNVERIFIED",
+    NO_EVIDENCE_LABEL: "NO EVIDENCE",
+}
+VERDICT_PLAIN = {  # plain words printed alongside, for every reader
+    "Supports": "Likely true",
+    "Refutes": "Likely false",
+    "Not Enough Info": "Not enough info",
+    ABSTAIN_LABEL: "Unsure",
+    NO_EVIDENCE_LABEL: "Outside our archive",
+}
+VERDICT_SHORT = VERDICT_WORD  # backwards-compatible alias
+SOURCE_NAMES = {"curated_kb": "Curated fact library", "xnli": "XNLI corpus"}
+NATIVE_NAMES = {"en": "English", "hi": "हिन्दी", "ar": "العربية", "ru": "Русский"}
 _DATE_PREFIX = re.compile(r"^\s*[^—\n]{0,30}\d[^—\n]{0,30}\s+—\s+")
 
 
 def _short(verdict: str) -> str:
-    return VERDICT_SHORT.get(verdict, verdict.upper())
+    return VERDICT_WORD.get(verdict, verdict.upper())
 
 
 def _source_label(src: str) -> str:
     src = str(src or "")
     if src.startswith("xfact"):
-        return "X-FACT news"
-    return SOURCE_NAMES.get(src, "Corpus")
+        return "News fact-check (X-FACT)"
+    return SOURCE_NAMES.get(src, "Evidence library")
 
 
 def _clean_snippet(text: str) -> str:
@@ -1054,74 +2081,109 @@ def _clean_snippet(text: str) -> str:
     return _DATE_PREFIX.sub("", str(text)).strip()
 
 
+def _sure_word(conf: float, tau: float) -> str:
+    if conf < tau:
+        return "Not sure enough"
+    if conf >= 0.85:
+        return "Very sure"
+    if conf >= 0.70:
+        return "Fairly sure"
+    return "Somewhat sure"
+
+
+def _strength(score: float) -> str:
+    word = "Strong match" if score >= 0.85 else "Good match" if score >= 0.70 else "Partial match"
+    on = max(1, min(5, round(score * 5)))
+    boxes = "".join(f"<i class='{'on' if k < on else ''}'></i>" for k in range(5))
+    return f"<span class='np-strength'>{boxes} {word}</span>"
+
+
+def _stamp(verdict: str, extra_cls: str = "", with_icon: bool = False) -> str:
+    color = VERDICT_COLORS.get(verdict, "#38322c")
+    icon = f"<span class='ic'>{VERDICT_ICON.get(verdict, '')}</span>" if with_icon else f"{VERDICT_ICON.get(verdict, '')} "
+    words = html.escape(_short(verdict)).replace(" ", "<br>", 1) if with_icon else html.escape(_short(verdict))
+    return f"<span class='np-stamp {extra_cls}' style='--vc:{color};'>{icon}{words}</span>"
+
+
 def _plain_sentence(res: dict[str, Any]) -> str:
     verdict = res["verdict"]
     if res.get("no_relevant_evidence"):
-        return ("This claim is outside what PolyVerity knows: nothing in its evidence index is close enough, "
-                "so it does not guess.")
+        return "Our reporters couldn't find anything close enough to this claim, so we won't guess."
     if verdict == "Supports":
-        return "The most relevant evidence backs this claim."
+        return "The best evidence we found backs this claim up."
     if verdict == "Refutes":
-        return "The most relevant evidence contradicts this claim."
+        return "The best evidence we found says this claim is wrong."
     if verdict == "Not Enough Info":
-        return "Related evidence was found, but it neither confirms nor contradicts the claim."
-    lean = res.get("raw_pred_label", "")
-    return (f"The model leans <b>{html.escape(lean)}</b> but is only {res['confidence']:.0%} sure, below the "
-            f"{res['threshold']:.0%} needed, so it does not give a verdict.")
+        return "We found related evidence, but it doesn't clearly confirm or deny the claim."
+    lean = VERDICT_PLAIN.get(res.get("raw_pred_label", ""), res.get("raw_pred_label", ""))
+    return (f"It leans towards <b>{html.escape(lean.lower())}</b>, but we're only {res['confidence']:.0%} sure — "
+            f"not enough to print a firm answer.")
+
+
+EMPTY_STATE_HTML = (
+    "<div class='np'><div class='np-wait'><div class='big'>The desk is waiting for your claim</div>"
+    "<p>Type one above and press <b>Check this claim</b> — or pick one of today's rumours.</p></div></div>"
+)
 
 
 def _render_verdict_html(res: dict[str, Any]) -> str:
     verdict = res["verdict"]
-    color = VERDICT_COLORS.get(verdict, "#34495E")
+    color = VERDICT_COLORS.get(verdict, "#38322c")
     lang = res["detected_lang"]
     dir_attr = "rtl" if lang == "ar" else "ltr"
     lang_name = LANG_NAMES.get(lang, lang)
-    ver_tag = str(res.get("verifier_version", "v1")).upper()
     lat_ms = float(res.get("latency_ms", 0.0))
-    lat_bit = f" · {ver_tag} · {lat_ms:.0f} ms" if lat_ms > 0 else f" · {ver_tag}"
 
+    facts = [f"Language: <b>{html.escape(lang_name)}</b>"]
     if res.get("no_relevant_evidence"):
         best_sc = float(res.get("best_evidence_score", 0.0))
         min_ev = float(res.get("min_evidence_score", MIN_EVIDENCE_SIMILARITY))
-        meter = ""
-        meta = (f"Detected language: <b>{html.escape(lang_name)}</b> · best match relevance "
-                f"<b>{best_sc:.2f}</b>, needs {min_ev:.2f}{html.escape(lat_bit)}")
+        meter = (
+            f"<div class='np-meter-t'><span>Closest match in our archive</span><b>{best_sc:.0%}</b></div>"
+            f"<div class='np-meter'><div class='fill' style='width:{best_sc * 100:.1f}%;'></div>"
+            f"<div class='tick' style='left:calc({min_ev * 100:.1f}% - 2px);'></div></div>"
+            f"<div class='np-meter-note'>The black line marks the {min_ev:.0%} match we need before we'll judge a claim.</div>"
+        )
         scores = ""
     else:
         conf, tau = float(res["confidence"]), float(res["threshold"])
         meter = (
-            f"<div class='pv-meter'><div class='fill' style='width:{conf * 100:.1f}%;background:{color};'></div>"
-            f"<div class='tick' style='left:calc({tau * 100:.1f}% - 1px);' title='needed to give a verdict'></div></div>"
-            f"<div class='pv-meter-lbl'><span>Confidence <b>{conf:.0%}</b></span>"
-            f"<span>needed for a verdict: {tau:.0%}</span></div>"
+            f"<div class='np-meter-t'><span>How sure are we? {_sure_word(conf, tau)}</span><b>{conf:.0%}</b></div>"
+            f"<div class='np-meter'><div class='fill' style='width:{conf * 100:.1f}%;'></div>"
+            f"<div class='tick' style='left:calc({tau * 100:.1f}% - 2px);'></div></div>"
+            f"<div class='np-meter-note'>The black line marks the {tau:.0%} certainty we need before printing a firm answer.</div>"
         )
         ev0 = res["evidences"][0] if res.get("evidences") else None
-        ev_bit = (f" · judged against <b>{html.escape(LANG_NAMES.get(ev0['lang'], ev0['lang']))}</b> evidence "
-                  f"(relevance {ev0['score']:.2f})") if ev0 else ""
-        meta = f"Detected language: <b>{html.escape(lang_name)}</b>{ev_bit}{html.escape(lat_bit)}"
+        if ev0:
+            facts.append(f"Main evidence in <b>{html.escape(LANG_NAMES.get(ev0['lang'], ev0['lang']))}</b>")
         rows = "".join(
-            f"<div class='pv-meter-lbl' style='margin-top:6px;'><span>{html.escape(k)}</span><span>{v:.1%}</span></div>"
-            f"<div class='pv-meter' style='height:6px;margin:3px 0 0;'><div class='fill' style='height:6px;width:{v * 100:.1f}%;"
-            f"background:{VERDICT_COLORS.get(k, '#555')};'></div></div>"
+            f"<div class='np-prob'><span>{VERDICT_ICON.get(k, '')} {html.escape(VERDICT_WORD.get(k, k).capitalize())}</span>"
+            f"<span class='bar'><i style='width:{v * 100:.1f}%;background:{VERDICT_COLORS.get(k, '#555')};'></i></span>"
+            f"<b>{v:.0%}</b></div>"
             for k, v in res["probabilities"].items()
         )
-        scores = f"<details class='pv-more'><summary>Show all three scores</summary>{rows}</details>"
+        scores = f"<details class='np-more'><summary>See the full breakdown</summary>{rows}</details>"
+    if lat_ms > 0:
+        facts.append(f"Checked in <b>{lat_ms:.0f} ms</b>")
+    facts.append(f"Model <b>{html.escape(str(res.get('verifier_version', 'v1')).upper())}</b>")
 
     local_note = ""
     expl = str(res.get("explanation", ""))
     if lang != "en" and "[EN]" in expl:
         local_txt = expl.split("[EN]")[0].strip()
         if local_txt:
-            local_note = (f"<details class='pv-more'><summary>Explanation in {html.escape(lang_name)}</summary>"
-                          f"<div dir='{dir_attr}' class='pv-ev-tr' style='font-size:14px;'>{html.escape(local_txt)}</div></details>")
+            local_note = (f"<details class='np-more'><summary>Explanation in {html.escape(lang_name)}</summary>"
+                          f"<div dir='{dir_attr}' class='np-tr'>{html.escape(local_txt)}</div></details>")
 
     return (
-        f"<div class='pv-wrap'><div class='pv-card pv-verdict' style='border-color:{color};'>"
-        f"<div class='pv-row'><span class='pv-badge' style='background:{color};'>"
-        f"<span>{VERDICT_ICON.get(verdict, '')}</span>{html.escape(_short(verdict))}</span></div>"
-        f"<div dir='{dir_attr}' class='pv-claim'>“{html.escape(res['claim'])}”</div>"
-        f"<div class='pv-sub'>{_plain_sentence(res)}</div>"
-        f"{meter}<div class='pv-meta'>{meta}</div>{scores}{local_note}</div></div>"
+        f"<div class='np'><article class='np-result' style='--vc:{color};' role='status' aria-live='polite'>"
+        f"<div class='np-kicker'>Fact check · Detected language: {html.escape(lang_name)}</div>"
+        f"<div class='np-result-grid'><div>"
+        f"<h2 dir='{dir_attr}' class='np-claim'>“{html.escape(res['claim'])}”</h2>"
+        f"<p class='np-verdict-line'><b>Our verdict: {html.escape(VERDICT_PLAIN.get(verdict, verdict))}.</b> {_plain_sentence(res)}</p>"
+        f"</div><div class='np-stamp-wrap'>{_stamp(verdict, 'mid', with_icon=True)}"
+        f"<div class='np-stamp-plain'>{html.escape(VERDICT_PLAIN.get(verdict, ''))}</div></div></div>"
+        f"{meter}{scores}{local_note}</article></div>"
     )
 
 
@@ -1132,38 +2194,37 @@ def _render_evidence_html(
     source_map: dict[str, str] | None = None,
     user_lang: str = "en",
 ) -> str:
+    """Top-3 cross-lingual evidence snippets with language tags and similarity scores (as specified in the plan)."""
     if not evidences:
         return ""
     source_map = source_map or {}
     cards = []
-    for idx, ev in enumerate(evidences, start=1):
+    for idx, ev in enumerate(evidences[:3], start=1):
         dir_ev = "rtl" if ev["lang"] == "ar" else "ltr"
         text = _clean_snippet(ev["text"])
         loc = _clean_snippet(ev.get("localized_text", ""))
-        show_tr = bool(loc) and normalize_text(loc) != normalize_text(text)
+        show_tr = idx == 1 and bool(loc) and normalize_text(loc) != normalize_text(text)
         tr_dir = "rtl" if user_lang == "ar" else "ltr"
-        tr_html = (f"<div dir='{tr_dir}' class='pv-ev-tr'>Translated to {html.escape(LANG_NAMES.get(user_lang, user_lang))}: "
+        tr_html = (f"<div dir='{tr_dir}' class='np-tr'><b>{html.escape(LANG_NAMES.get(user_lang, user_lang))}:</b> "
                    f"{html.escape(loc)}</div>") if show_tr else ""
-        used = "<span class='pv-chip used'>Primary evidence</span>" if idx == 1 else ""
-        score = float(ev["score"])
-        rerank_chip = (
-            f"<span class='pv-chip'>Reranker {float(ev['rerank_score']):.2f}</span>"
-            if ev.get("rerank_score") is not None
-            else ""
-        )
+        score = max(0.0, min(float(ev["score"]), 1.0))
+        main_tag = "<span class='m'>★ Main</span>" if idx == 1 else ""
         cards.append(
-            f"<div class='pv-card'><div class='pv-row'>{used}"
-            f"<span class='pv-chip'>{html.escape(ev['lang'].upper())} · {html.escape(LANG_NAMES.get(ev['lang'], ev['lang']))}</span>"
-            f"<span class='pv-chip'>{html.escape(_source_label(source_map.get(str(ev.get('doc_id')), '')))}</span>"
-            f"{rerank_chip}"
-            f"<span class='pv-rel'>relevance <span class='bar'><i style='width:{max(0.0, min(score, 1.0)) * 100:.0f}%'></i></span>"
-            f"<b>{score:.2f}</b></span></div>"
-            f"<div dir='{dir_ev}' class='pv-ev-text'>{html.escape(text)}</div>{tr_html}</div>"
+            f"<div class='np-src{' main' if idx == 1 else ''}' style='animation-delay:{idx * 0.12:.2f}s'>"
+            f"<div class='np-src-top'>{main_tag}<b>{idx}</b> · {html.escape(ev['lang'].upper())} "
+            f"{html.escape(NATIVE_NAMES.get(ev['lang'], ev['lang']))} · "
+            f"{html.escape(_source_label(source_map.get(str(ev.get('doc_id')), '')))}"
+            f"<span class='np-sim'>similarity <b>{score:.2f}</b></span></div>"
+            f"<div dir='{dir_ev}' class='np-src-text'>{html.escape(text)}</div>{tr_html}</div>"
         )
-    return f"<div class='pv-wrap'><div class='pv-h'>Cross-lingual evidence ({len(evidences)})</div>{''.join(cards)}</div>"
+    return (
+        f"<div class='np'><div class='np-src-h'>Top evidence ({len(cards)})</div>"
+        f"<div class='np-srcs'>{''.join(cards)}</div></div>"
+    )
 
 
 def _render_stress_html(out: dict[str, Any]) -> str:
+    """4-language adversarial stress test: PolyVerity vs the BM25 baseline, with match / flip markers per language."""
     rows = out["rows"]
 
     def agree(labels: list[str]) -> int:
@@ -1172,37 +2233,231 @@ def _render_stress_html(out: dict[str, Any]) -> str:
     ours_labels = [r["ours_verdict"] if r["ours_verdict"] == NO_EVIDENCE_LABEL else r["ours_raw_label"] for r in rows]
     base_labels = [r["b1b_verdict"] for r in rows]
     n_ours, n_base, n = agree(ours_labels), agree(base_labels), len(rows)
-    ver_lbl = str(out.get("verifier_version", "v1")).upper()
-    ours_sub = "BGE-M3 + Reranker + mDeBERTa V2" if ver_lbl.startswith("V2") else "BGE-M3 retrieval + mDeBERTa"
 
-    def summary(title: str, k: int, sub: str) -> str:
+    def summary(who: str, k: int, desc: str) -> str:
         ok = k == n
-        col = "#1E8449" if ok else "#C0392B"
-        return (f"<div class='pv-card' style='border-color:{col};border-width:2px;'>"
-                f"<div class='pv-lang'>{html.escape(title)}</div>"
-                f"<div class='pv-big' style='color:{col};'>{k}/{n} agree {'✓' if ok else '✗'}</div>"
-                f"<div class='pv-meta'>{html.escape(sub)}</div></div>")
+        col = "#166534" if ok else "#b91c1c"
+        word = "CONSISTENT" if ok else "INCONSISTENT"
+        return (f"<div style='--sc:{col};'><div class='who'>{html.escape(who)}</div>"
+                f"<div class='big'>{'✓' if ok else '✗'} {k} of {n} agree</div><div class='d'><b>{word}</b> · {html.escape(desc)}</div></div>")
 
-    head = (f"<div class='pv-summary'>{summary('PolyVerity (ours)', n_ours, ours_sub)}"
-            f"{summary('Keyword baseline (B1b)', n_base, 'BM25 retrieval + TF-IDF classifier')}</div>")
+    head = (f"<div class='np-sum'>{summary('PolyVerity', n_ours, 'BGE-M3 + mDeBERTa')}"
+            f"{summary('Baseline (B1b)', n_base, 'BM25 + TF-IDF')}</div>")
+
+    def mark(label: str, ref: str) -> str:
+        return "<span class='np-ok'>✓ match</span>" if label == ref else "<span class='np-flip'>✗ flips</span>"
+
     cards = []
-    for r, lab in zip(rows, ours_labels):
-        shown = r["ours_verdict"]  # what the user sees: UNVERIFIED when below the threshold
-        color = VERDICT_COLORS.get(shown, "#34495E")
+    for i, (r, lab, base) in enumerate(zip(rows, ours_labels, base_labels)):
+        shown = r["ours_verdict"]
         d = "rtl" if r["lang"] == "ar" else "ltr"
-        conf = "" if shown == NO_EVIDENCE_LABEL else f" · {float(r['ours_confidence']):.0%}"
-        abst = f"leans {lab}" if shown == ABSTAIN_LABEL else ""
-        ev_lang = r.get("top_evidence_lang", "none")
-        ev_txt = ("no evidence" if ev_lang == "none" else
-                  f"evidence: {html.escape(LANG_NAMES.get(ev_lang, ev_lang))}, relevance {float(r['top_evidence_score']):.2f}")
+        ref_o, ref_b = ours_labels[0], base_labels[0]
+        o_mark = "<span class='np-ref'>reference</span>" if i == 0 else mark(lab, ref_o)
+        b_mark = "<span class='np-ref'>reference</span>" if i == 0 else mark(base, ref_b)
         cards.append(
-            f"<div class='pv-card'><div class='pv-lang'>{html.escape(r['language_name'])}</div>"
-            f"<div dir='{d}' class='pv-ev-text'>{html.escape(r['translated_claim'])}</div>"
-            f"<span class='pv-small-badge' style='background:{color};'>{VERDICT_ICON.get(shown, '')} {html.escape(_short(shown))}{conf}</span>"
-            f"<div class='pv-meta'>{abst.strip()}{' · ' if abst else ''}{ev_txt}</div>"
-            f"<div class='pv-meta'>Baseline says: <b>{html.escape(r['b1b_verdict'])}</b></div></div>"
+            f"<div class='np-dispatch' style='animation-delay:{i * 0.12:.2f}s'>"
+            f"<div class='city'>{html.escape(NATIVE_NAMES.get(r['lang'], r['language_name']))}</div>"
+            f"<div dir='{d}' class='txt'>{html.escape(r['translated_claim'])}</div>"
+            f"<div class='np-vs'><span class='who'>PolyVerity</span>{_stamp(shown)}{o_mark}</div>"
+            f"<div class='np-vs base'><span class='who'>Baseline</span>"
+            f"<b>{html.escape(VERDICT_PLAIN.get(base, base))}</b>{b_mark}</div></div>"
         )
-    return f"<div class='pv-wrap'>{head}<div class='pv-h'>Verdict per language</div><div class='pv-grid'>{''.join(cards)}</div></div>"
+    return f"<div class='np'>{head}<div class='np-dispatches'>{''.join(cards)}</div></div>"
+
+
+def _render_translation_html(res: dict[str, Any]) -> str:
+    src, tgt = res["src_lang"], res["tgt_lang"]
+    d_out = "rtl" if tgt == "ar" else "ltr"
+    d_in = "rtl" if src == "ar" else "ltr"
+    return (
+        "<div class='np'><article class='np-result np-tr-result'>"
+        f"<div class='np-kicker'>Translation · {html.escape(LANG_NAMES.get(src, src))} → {html.escape(LANG_NAMES.get(tgt, tgt))}</div>"
+        f"<div dir='{d_out}' class='np-tr-out'>{html.escape(res['translation'])}</div>"
+        f"<div class='np-tr-orig'><b>Original ({html.escape(NATIVE_NAMES.get(src, src))}):</b> "
+        f"<span dir='{d_in}'>{html.escape(res['source_text'])}</span></div>"
+        f"<div class='np-facts'>Translated by <b>{html.escape(res.get('engine', 'NLLB-200'))}</b>"
+        f" &nbsp;·&nbsp; <b>{float(res.get('latency_ms', 0)):.0f} ms</b></div>"
+        "</article></div>"
+    )
+
+
+TRANSLATE_EMPTY_HTML = (
+    "<div class='np'><div class='np-wait'><div class='big'>Nothing to translate yet</div>"
+    "<p>Type on the left, pick a language, press <b>Translate</b>.</p></div></div>"
+)
+
+
+def _today() -> str:
+    import datetime as _dt
+
+    d = _dt.date.today()
+    return f"{d.strftime('%A')}, {d.strftime('%B')} {d.day}, {d.year}"
+
+
+def _folio(page_no: int, section: str) -> str:
+    return (f"<div class='np'><div class='np-folio'><span class='g'>The PolyVerity Times</span>"
+            f"<span>Page {page_no} · {html.escape(section)}</span><span>{_today()}</span></div></div>")
+
+
+def _cover_html() -> str:
+    """The folded front cover: name, headline, a photo, and what's inside. Nothing else."""
+    inside = (("check", "Live Fact-Check", "P. 2"), ("world", "4-Language Stress Test", "P. 4"),
+              ("translate", "The Translation Desk", "P. 6"), ("guide", "Reader's Guide", "P. 8"))
+    items = "".join(
+        f"<li data-pv-go='{pid}' role='link' tabindex='0'><span>{t}</span><i class='lead'></i><small>{pg}</small></li>"
+        for pid, t, pg in inside
+    )
+    return (
+        "<div class='np'>"
+        "<div class='np-mast np-cover-mast'>The PolyVerity Times</div>"
+        f"<div class='np-dateline'><span>{_today()}</span><span>EN · हिन्दी · العربية · RU</span></div>"
+        "<div class='np-cover-h'>Is it true?</div>"
+        "<div class='np-sub'>Check any claim, in 4 languages</div>"
+        "<div class='np-cover-row'>"
+        f"<div><div class='np-box'><div class='np-box-h'>Inside</div><ol class='np-cover-list'>{items}</ol></div></div>"
+        "</div></div>"
+    )
+
+
+def _rail_sources(engine: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Real content for the side piles: the pipeline's own cached verdicts + passages from the curated evidence KB."""
+    cache = getattr(engine, "demo_cache", None) or {}
+    paths = getattr(engine, "paths", None)
+    if not cache.get("tab1"):
+        try:
+            paths = paths or ensure_dirs()
+            if paths["demo_cache"].exists():
+                cache = load_json(paths["demo_cache"])
+        except Exception:
+            cache = {}
+    verdicts = [r for r in (cache.get("tab1") or {}).values() if isinstance(r, dict) and r.get("verdict")]
+    kb: list[dict[str, Any]] = []
+    try:
+        paths = paths or ensure_dirs()
+        kb_path = paths.get("curated_kb")
+        if kb_path is not None and Path(kb_path).exists():
+            kb = [p for p in load_json(kb_path) if isinstance(p, dict) and p.get("text")]
+    except Exception:
+        kb = []
+    return verdicts, kb
+
+
+def _rails_html(verdicts: list[dict[str, Any]], kb: list[dict[str, Any]]) -> str:
+    """Two piles of little papers drifting down the desk. Every item is real project data:
+    a cached pipeline verdict (claim, stamp, confidence, top evidence) or an evidence passage from the curated KB."""
+    def short(t: str, n: int) -> str:
+        t = _clean_snippet(t)
+        return t if len(t) <= n else t[: n - 1].rstrip() + "…"
+
+    tilts = ("-7deg", "5deg", "-3deg", "8deg", "-9deg", "4deg", "-5deg", "7deg", "-2deg", "6deg")
+    shifts = ("-14px", "12px", "-6px", "16px", "-18px", "8px", "-10px", "14px", "-4px", "10px")
+
+    def wrap(i: int, inner: str) -> str:
+        return (f"<div class='np-mini' style='--tilt:{tilts[i % 10]};--shift:{shifts[i % 10]};z-index:{(i * 7) % 5 + 1}'>"
+                f"<div class='m'>The PolyVerity Times</div>{inner}<div class='lines'></div></div>")
+
+    def verdict_mini(i: int, r: dict[str, Any]) -> str:
+        lang = str(r.get("detected_lang", ""))
+        d = "rtl" if lang == "ar" else "ltr"
+        ev = (r.get("evidences") or [{}])[0]
+        ev_txt = ev.get("localized_text") or ev.get("text") or ""
+        conf = "" if r.get("no_relevant_evidence") else f"{float(r.get('confidence', 0)):.0%} sure"
+        return wrap(i, f"<div class='d'><span>Fact check · {html.escape(lang.upper())}</span><span>{conf}</span></div>"
+                       f"<div class='h' dir='{d}'>{html.escape(short(str(r.get('claim', '')), 70))}</div>"
+                       f"{_stamp(str(r['verdict']))}"
+                       + (f"<div class='t' dir='{'rtl' if ev.get('lang') == 'ar' and ev_txt == ev.get('text') else 'ltr'}'>"
+                          f"{html.escape(short(ev_txt, 80))}</div>" if ev_txt else ""))
+
+    def kb_mini(i: int, p: dict[str, Any]) -> str:
+        lang = str(p.get("lang", ""))
+        d = "rtl" if lang == "ar" else "ltr"
+        topic = str(p.get("topic", "")).replace("_", " ").strip().title()
+        return wrap(i, f"<div class='d'><span>Evidence archive · {html.escape(lang.upper())}</span><span></span></div>"
+                       f"<div class='h'>{html.escape(topic)}</div>"
+                       f"<div class='t' dir='{d}'>{html.escape(short(str(p['text']), 110))}</div>")
+
+    # one KB passage per topic, rotating through the four languages, so the piles stay varied
+    picked, seen = [], set()
+    for k, p in enumerate(kb):
+        topic = p.get("topic")
+        if topic in seen or p.get("lang") != LANGS[len(picked) % len(LANGS)]:
+            continue
+        seen.add(topic)
+        picked.append(p)
+        if len(picked) >= 10:
+            break
+    items = []
+    for j in range(max(len(verdicts), len(picked))):
+        if j < len(verdicts):
+            items.append(("v", verdicts[j]))
+        if j < len(picked):
+            items.append(("k", picked[j]))
+    if not items:
+        return ""
+    minis = [verdict_mini(i, x) if kind == "v" else kb_mini(i, x) for i, (kind, x) in enumerate(items)]
+    left, right = "".join(minis[0::2]), "".join(minis[1::2])
+    # each track holds its papers twice so the endless downward drift loops seamlessly
+    return (f"<div class='np-rail left' aria-hidden='true'><div class='np-rail-track'>{left}{left}</div></div>"
+            f"<div class='np-rail right' aria-hidden='true'><div class='np-rail-track'>{right}{right}</div></div>")
+
+
+def _guide_html(engine: Any) -> tuple[str, str]:
+    """Stamp legend + reader questions, describing what this code actually does (values read from the engine/config)."""
+    tau = float(getattr(engine, "default_threshold", 0.0))
+    items = (
+        ("Supports", "The retrieved evidence entails the claim."),
+        ("Refutes", "The retrieved evidence contradicts the claim."),
+        ("Not Enough Info", "Related evidence, but it neither confirms nor contradicts."),
+        (ABSTAIN_LABEL, f"Calibrated confidence is below the {tau:.0%} threshold, so no firm verdict."),
+        (NO_EVIDENCE_LABEL, f"No evidence passes the {MIN_EVIDENCE_SIMILARITY:.2f} relevance gate, so we don't guess."),
+    )
+    rows = "".join(
+        f"<div class='np-legend-row'><div>{_stamp(k)}</div><div><h4>{VERDICT_PLAIN[k]}</h4><p>{d}</p></div></div>"
+        for k, d in items
+    )
+    ver = str(getattr(engine, "verifier_version", "v1")).upper()
+    rerank = " + bge-reranker-v2-m3" if getattr(engine, "has_reranker", False) else ""
+    letters = (
+        ("“Which languages work?”", "English, Hindi (Devanagari), Arabic (right-to-left) and Russian (Cyrillic). "
+                                    "The language is detected from the script."),
+        ("“Where's the evidence from?”", "Our indexed corpus: XNLI premises and X-FACT evidence snippets in all four "
+                                          "languages, plus a curated fact library. It is searched across languages without translating first."),
+        ("“Which models are used?”", f"BGE-M3 retrieval{rerank}, the {ver} mDeBERTa-v3 verifier with temperature "
+                                      "calibration, and NLLB-200 for translation. All open-source, no paid APIs."),
+        ("“Why ‘unverified’ sometimes?”", f"When calibrated confidence is under {tau:.0%}, we show UNVERIFIED instead of guessing."),
+    )
+    letters_html = "".join(f"<div class='np-letter'><div class='q'>{q}</div><div class='a'>{a}</div></div>" for q, a in letters)
+    legend = (
+        "<div class='np'><div class='np-src-h' style='margin-top:6px;'>Our stamps, explained</div>"
+        f"<div class='np-legend' style='grid-template-columns:1fr;'>{rows}</div></div>"
+    )
+    letters_page = (
+        "<div class='np'><div class='np-section' style='font-size:clamp(34px,3.6vw,54px);'>Letters to the Editor</div>"
+        f"<div class='np-letters'>{letters_html}</div></div>"
+    )
+    return legend, letters_page
+
+
+def _section_head(page_no: int, title: str, deck: str) -> str:
+    return f"<div class='np'><div class='np-section'>{html.escape(title)}</div><p class='np-section-deck'>{deck}</p></div>"
+
+
+def _step_label(n: str, title: str, hint: str = "") -> str:
+    hint_html = f"<div class='np-step-hint'>{hint}</div>" if hint else ""
+    return f"<div class='np'><div class='np-step'><span class='n'>{n}</span>{title}</div>{hint_html}</div>"
+
+
+def _supported_kwargs(fn: Any, **kwargs: Any) -> dict[str, Any]:
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+NAV_PAGES = (("cover", "Cover"), ("check", "Check"), ("world", "Stress"), ("translate", "Translate"), ("guide", "Guide"))
 
 
 def build_gradio_app(engine: Any) -> Any:
@@ -1214,7 +2469,6 @@ def build_gradio_app(engine: Any) -> Any:
         source_map = dict(zip(corpus["doc_id"].astype(str), corpus["source"].astype(str)))
 
     ver_tag = str(getattr(engine, "verifier_version", "v1")).upper()
-    reranker_pill = "BGE-M3 + Cross-Encoder Reranker" if getattr(engine, "has_reranker", False) else "BGE-M3 Cross-Lingual RAG"
 
     def run_tab1(claim_text: str, threshold: float, min_ev_score: float) -> tuple[str, str]:
         if not normalize_text(claim_text):
@@ -1230,7 +2484,8 @@ def build_gradio_app(engine: Any) -> Any:
 
     def run_tab2(en_claim: str, threshold: float, min_ev_score: float) -> str:
         if not normalize_text(en_claim):
-            return "<div class='pv-wrap'><div class='pv-card'>Type an English claim first.</div></div>"
+            return ("<div class='np'><div class='np-wait'><div class='big'>Type a claim in English first</div>"
+                    "<p>Then press the button and our four desks will each check it.</p></div></div>")
         return _render_stress_html(engine.stress_test_4lang(en_claim, threshold=threshold, min_evidence_score=min_ev_score))
 
     def _make_quick_handler(item: dict[str, str]):
@@ -1239,69 +2494,135 @@ def build_gradio_app(engine: Any) -> Any:
             return item["claim"], item["en_seed"], v_html, e_html
         return _handler
 
-    # CSS is injected through an HTML block so it works the same on Gradio 5 and 6.
-    with gr.Blocks(title="PolyVerity — Cross-Lingual Fact-Checking") as demo:
-        gr.HTML(
-            f"<style>{UI_CSS}</style>"
-            f"<div class='pv-wrap pv-hero'>"
-            f"<div class='pv-title'>PolyVerity</div>"
-            f"<div class='pv-tagline'>Translation-free cross-lingual fact verification across "
-            f"<b>English, Hindi, Arabic, and Russian</b> — with cross-encoder evidence reranking and calibrated abstention.</div>"
-            f"<div class='pv-pills'>"
-            f"<span class='pv-pill accent'>4 Scripts · EN · HI · AR · RU</span>"
-            f"<span class='pv-pill'>{html.escape(reranker_pill)}</span>"
-            f"<span class='pv-pill'>Verifier {html.escape(ver_tag)} · Per-Lang Calibrated</span>"
-            f"</div></div>"
-        )
-        with gr.Tabs():
-            with gr.Tab("Fact-check a claim"):
+    def _go_js(pid: str) -> str:
+        return f"() => {{ if (window.pvGo) window.pvGo('{pid}'); }}"
+
+    def nav_row(current: str) -> None:
+        with gr.Row(elem_classes=["np-nav"]):
+            for pid, label in NAV_PAGES:
+                cls = ["np-nav-btn"] + (["np-nav-active"] if pid == current else [])
+                b = gr.Button(label, elem_classes=cls, size="sm", min_width=120)
+                b.click(fn=None, js=_go_js(pid))
+
+    def turn_button(label: str, pid: str) -> None:
+        b = gr.Button(label, elem_classes=["np-turn"])
+        b.click(fn=None, js=_go_js(pid))
+
+    blocks_kwargs = _supported_kwargs(
+        gr.Blocks.__init__, title="The PolyVerity Times — Check if it's true", head=UI_FONTS_HEAD, js=UI_APP_JS
+    )
+    with gr.Blocks(**blocks_kwargs) as demo:
+        # CSS is injected through an HTML block so it works the same on Gradio 5 and 6.
+        gr.HTML(f"<style>{UI_CSS}</style>", elem_classes=["pv-bare"])
+
+        # Each section is an open two-page spread: a gr.Row holding a left and a right page column.
+        def spread(pid: str):
+            return gr.Row(elem_id=f"pv-spread-{pid}", elem_classes=["np-spread"], equal_height=True)
+
+        def page(side: str):
+            return gr.Column(elem_classes=["np-page", f"np-{side}"], scale=1, min_width=0)
+
+        gr.HTML(_rails_html(*_rail_sources(engine)), elem_classes=["pv-bare"])
+
+        # ------------------------------ Page 1: the folded cover ------------------------------
+        with gr.Row(elem_id="pv-spread-cover", elem_classes=["np-spread"], equal_height=True):
+            with gr.Column(elem_classes=["np-page", "np-coverpage"], scale=1, min_width=0):
+                gr.HTML(_cover_html(), elem_classes=["pv-bare"])
+                turn_button("Open the paper  →", "check")
+
+        # ------------------------------ Pages 3–4: Fact Check Desk ------------------------------
+        with spread("check"):
+            with page("left"):
+                nav_row("check")
+                gr.HTML(_section_head(2, "Live Fact-Check", "Paste a claim in any of 4 languages. We stamp the verdict."), elem_classes=["pv-bare"])
+                gr.HTML(_step_label("1", "Your claim", "English, हिन्दी, العربية or Русский"),
+                        elem_classes=["pv-bare"])
+                claim_box = gr.Textbox(lines=2, value="", label="Your claim", show_label=False,
+                                       placeholder="For example: Drinking hot water cures COVID-19")
                 with gr.Row():
-                    claim_box = gr.Textbox(
-                        lines=2,
-                        value=CURATED_DEMO_CLAIMS[0]["claim"],
-                        label="Enter a claim in English, Hindi, Arabic, or Russian",
-                        placeholder="e.g. Drinking hot water cures COVID-19",
-                        scale=5,
-                    )
-                    verify_btn = gr.Button("Check claim", variant="primary", size="lg", scale=1)
-                gr.HTML("<div class='pv-quick-lbl'>1-click demo claims:</div>")
+                    verify_btn = gr.Button("Check it  →", elem_classes=["np-go"], scale=3)
+                    clear_btn = gr.Button("Clear", elem_classes=["np-clear"], scale=1)
+                gr.HTML(_step_label("2", "Or tap an example"),
+                        elem_classes=["pv-bare"])
                 quick_btns: list[tuple[Any, dict[str, str]]] = []
+                examples = [CURATED_DEMO_CLAIMS[k] for k in (0, 1, 2, 3)]   # Hindi, Russian, Arabic, English
+                for i in range(0, len(examples), 2):
+                    with gr.Row():
+                        for item in examples[i:i + 2]:
+                            btn = gr.Button(item["pill"], elem_classes=["np-clip"])
+                            quick_btns.append((btn, item))
+            with page("right"):
+                gr.HTML(_folio(3, "Today's verdict"), elem_classes=["pv-bare"])
+                verdict_out = gr.HTML(value=EMPTY_STATE_HTML, elem_classes=["pv-bare"])
+                evidence_out = gr.HTML(elem_classes=["pv-bare"])
+
+        # ------------------------------ Pages 5–6: World Desk ------------------------------
+        with spread("world"):
+            with page("left"):
+                nav_row("world")
+                gr.HTML(_section_head(4, "The Stress Test", "One English claim, translated into Hindi, Arabic and Russian. "
+                                      "A trustworthy checker gives the same verdict every time."), elem_classes=["pv-bare"])
+                gr.HTML(_step_label("1", "Claim in English"), elem_classes=["pv-bare"])
+                en_seed_box = gr.Textbox(lines=2, value=CURATED_DEMO_CLAIMS[3]["en_seed"], label="Claim in English",
+                                         show_label=False)
+                stress_btn = gr.Button("Run the 4-language test  →", elem_classes=["np-go"])
+            with page("right"):
+                gr.HTML(_folio(5, "PolyVerity vs baseline"), elem_classes=["pv-bare"])
+                stress_out = gr.HTML(value=("<div class='np'><div class='np-wait'><div class='big'>Ready for the stress test</div>"
+                                            "<p>Press the button to compare.</p></div></div>"),
+                                     elem_classes=["pv-bare"])
+
+        # ------------------------------ Pages 6–7: Translation Desk ------------------------------
+        lang_choices = [("English", "en"), ("हिन्दी · Hindi", "hi"), ("العربية · Arabic", "ar"), ("Русский · Russian", "ru")]
+        with spread("translate"):
+            with page("left"):
+                nav_row("translate")
+                gr.HTML(_section_head(6, "The Translation Desk", "Read any text in your own language."), elem_classes=["pv-bare"])
+                gr.HTML(_step_label("1", "Text to translate"), elem_classes=["pv-bare"])
+                tr_in = gr.Textbox(lines=3, value="", label="Text to translate", show_label=False,
+                                   placeholder="Type or paste text in English, हिन्दी, العربية or Русский")
+                gr.HTML(_step_label("2", "From"), elem_classes=["pv-bare"])
+                tr_from = gr.Radio(choices=[("Detect it for me", "auto")] + lang_choices, value="auto",
+                                   show_label=False, elem_classes=["np-radio"])
+                gr.HTML(_step_label("3", "Into"), elem_classes=["pv-bare"])
+                tr_to = gr.Radio(choices=lang_choices, value="en", show_label=False, elem_classes=["np-radio"])
+                tr_btn = gr.Button("Translate  →", elem_classes=["np-go"])
+            with page("right"):
+                gr.HTML(_folio(7, "Translation"), elem_classes=["pv-bare"])
+                tr_out = gr.HTML(value=TRANSLATE_EMPTY_HTML, elem_classes=["pv-bare"])
+                tr_state = gr.State("")
+                tr_check_btn = gr.Button("Fact-check this translation  →", elem_classes=["np-turn"])
+
+        # ------------------------------ Pages 8–9: Reader's Guide ------------------------------
+        guide_left, guide_right = _guide_html(engine)
+        with spread("guide"):
+            with page("left"):
+                nav_row("guide")
+                gr.HTML(_section_head(8, "Reader's Guide", "What our stamps mean."),
+                        elem_classes=["pv-bare"])
+                gr.HTML(guide_left, elem_classes=["pv-bare"])
+            with page("right"):
+                gr.HTML(_folio(9, "Letters"), elem_classes=["pv-bare"])
+                gr.HTML(guide_right, elem_classes=["pv-bare"])
+                with gr.Accordion("Editor's settings (optional)", open=False):
+                    thresh_slider = gr.Slider(
+                        minimum=0.35, maximum=0.95, value=float(engine.default_threshold), step=0.01,
+                        label="How sure must we be before printing an answer?",
+                        info="Higher = more “unsure” answers, but firm answers are more reliable.",
+                    )
+                    min_ev_slider = gr.Slider(
+                        minimum=0.40, maximum=0.85, value=float(MIN_EVIDENCE_SIMILARITY), step=0.01,
+                        label="How close must the evidence be?",
+                        info="If nothing is at least this similar, we print “no evidence found”.",
+                    )
                 with gr.Row():
-                    for item in CURATED_DEMO_CLAIMS:
-                        btn = gr.Button(item["pill"], size="sm", variant="secondary")
-                        quick_btns.append((btn, item))
-                verdict_out = gr.HTML(value=EMPTY_STATE_HTML)
-                evidence_out = gr.HTML()
+                    turn_button("← Back to the cover", "cover")
+                    turn_button("Check a claim now →", "check")
 
-            with gr.Tab("Same claim, 4 languages"):
-                gr.Markdown(
-                    "Type one claim in English. PolyVerity translates it into **Hindi, Arabic, and Russian** and verifies "
-                    "each version independently — testing whether the verdict stays **consistent across all four scripts**."
-                )
-                with gr.Row():
-                    en_seed_box = gr.Textbox(lines=2, value=CURATED_DEMO_CLAIMS[0]["en_seed"], label="Claim in English", scale=4)
-                    stress_btn = gr.Button("Run 4-language test", variant="primary", size="lg", scale=1)
-                stress_out = gr.HTML()
-
-        with gr.Accordion("Advanced settings", open=False):
-            with gr.Row():
-                thresh_slider = gr.Slider(
-                    minimum=0.35, maximum=0.95, value=float(engine.default_threshold), step=0.01,
-                    label="Confidence needed to give a verdict (tau)",
-                    info="Below this, PolyVerity answers UNVERIFIED instead of guessing.",
-                )
-                min_ev_slider = gr.Slider(
-                    minimum=0.40, maximum=0.85, value=float(MIN_EVIDENCE_SIMILARITY), step=0.01,
-                    label="Minimum evidence relevance",
-                    info="If no evidence is at least this similar, the claim is treated as out of scope.",
-                )
-        gr.Markdown(
-            f"<div style='font-size:12px;opacity:.75;margin-top:8px;'>Hybrid BGE-M3 + BM25 RRF &amp; bge-reranker-v2-m3 · "
-            f"mDeBERTa-v3 ({ver_tag}) with calibrated confidence · NLLB-200 localization · runs locally, zero external APIs</div>"
-        )
-
+        # -------------------------------- Wiring --------------------------------
         verify_btn.click(fn=run_tab1, inputs=[claim_box, thresh_slider, min_ev_slider], outputs=[verdict_out, evidence_out])
         claim_box.submit(fn=run_tab1, inputs=[claim_box, thresh_slider, min_ev_slider], outputs=[verdict_out, evidence_out])
+        clear_btn.click(fn=lambda: ("", EMPTY_STATE_HTML, ""), outputs=[claim_box, verdict_out, evidence_out])
         for btn, item in quick_btns:
             btn.click(
                 fn=_make_quick_handler(item),
@@ -1309,8 +2630,33 @@ def build_gradio_app(engine: Any) -> Any:
                 outputs=[claim_box, en_seed_box, verdict_out, evidence_out],
             )
         stress_btn.click(fn=run_tab2, inputs=[en_seed_box, thresh_slider, min_ev_slider], outputs=[stress_out])
+
+        def run_translate(text: str, src: str, tgt: str) -> tuple[str, str]:
+            if not normalize_text(text):
+                return TRANSLATE_EMPTY_HTML, ""
+            res = engine.translate(text, src_lang=src, tgt_lang=tgt)
+            return _render_translation_html(res), res["translation"]
+
+        tr_btn.click(fn=run_translate, inputs=[tr_in, tr_from, tr_to], outputs=[tr_out, tr_state])
+        tr_in.submit(fn=run_translate, inputs=[tr_in, tr_from, tr_to], outputs=[tr_out, tr_state])
+        tr_check_btn.click(fn=lambda t: t, inputs=[tr_state], outputs=[claim_box]).then(fn=None, js=_go_js("check"))
         en_seed_box.submit(fn=run_tab2, inputs=[en_seed_box, thresh_slider, min_ev_slider], outputs=[stress_out])
 
+    # Gradio 6 moved head/js from Blocks() to launch(). Wrap launch() so the page-turn / intro scripts and fonts are
+    # always injected, including when the notebook calls a plain `app.launch(share=True)`.
+    launch_extra = _supported_kwargs(
+        gr.Blocks.launch,
+        **{k: v for k, v in {"head": UI_FONTS_HEAD, "js": UI_APP_JS}.items() if k not in blocks_kwargs},
+    )
+    demo._pv_launch_kwargs = launch_extra
+    _orig_launch = demo.launch
+
+    def _launch_with_ui(*args: Any, **kwargs: Any) -> Any:
+        for key, val in launch_extra.items():
+            kwargs.setdefault(key, val)
+        return _orig_launch(*args, **kwargs)
+
+    demo.launch = _launch_with_ui
     return demo
 
 
