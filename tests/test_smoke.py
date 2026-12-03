@@ -298,6 +298,7 @@ class TestPolyVeritySmoke(unittest.TestCase):
             "06_evidence_ablation.py",
             "07_upgrade_pipeline_v2.py",
             "08_upgrade_pipeline_v3.py",
+            "09_upgrade_pipeline_v4.py",
         ):
             py_compile.compile(str(PROJECT_ROOT / fname), doraise=True)
 
@@ -690,6 +691,57 @@ class TestPolyVeritySmoke(unittest.TestCase):
         nb = _json.loads((PROJECT_ROOT / "PolyVerity_Master.ipynb").read_text(encoding="utf-8"))
         all_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
         self.assertIn("08_upgrade_pipeline_v3.py", all_src)
+
+    def test_v4_conflict_free_batches_and_paths(self) -> None:
+        # 1) Verify all V4 paths exist in config.get_paths()
+        p = config.get_paths(PROJECT_ROOT)
+        for key in (
+            "bge_v4_dir",
+            "mdeberta_v4_dir",
+            "checkpoints_v4_dir",
+            "faiss_index_v4",
+            "reranked_v4_val",
+            "reranked_v4_test",
+            "temperature_v4_json",
+            "threshold_v4_json",
+        ):
+            self.assertIn(key, p, f"Missing V4 path key: {key}")
+
+        # 2) Verify build_conflict_free_batches with heavy XNLI-style group multiplicity
+        group_keys: list[str] = []
+        for g in range(40):
+            group_keys.extend([f"g_{g:03d}"] * 4)
+        for g in range(40, 50):
+            group_keys.extend([f"g_{g:03d}"] * 12)  # exact 12x shared premise case!
+
+        batch_size = 16
+        batches1 = config.build_conflict_free_batches(group_keys, batch_size=batch_size, seed=config.SEED)
+        batches2 = config.build_conflict_free_batches(group_keys, batch_size=batch_size, seed=config.SEED)
+        self.assertEqual(batches1, batches2, "build_conflict_free_batches must be deterministic")
+
+        seen_indices: list[int] = []
+        for b in batches1:
+            self.assertGreaterEqual(len(b), 2)
+            self.assertLessEqual(len(b), batch_size)
+            b_keys = [group_keys[idx] for idx in b]
+            self.assertEqual(len(b_keys), len(set(b_keys)), f"Duplicate group key found in batch: {b_keys}")
+            seen_indices.extend(b)
+
+        self.assertEqual(len(seen_indices), len(set(seen_indices)), "Duplicate sample index across batches!")
+        self.assertEqual(set(seen_indices), set(range(len(group_keys))))
+
+        # 3) Verify 09_upgrade_pipeline_v4.py invariants & PolyVerity_Master.ipynb V4 cell
+        v4_src = (PROJECT_ROOT / "09_upgrade_pipeline_v4.py").read_text(encoding="utf-8")
+        self.assertNotIn("warmup_ratio", v4_src)
+        self.assertIn("warmup_steps", v4_src)
+        self.assertIn("permute_mnli_head_to_polyverity", v4_src)
+        self.assertIn("0.85", v4_src)
+        self.assertNotIn("mean(", v4_src.split("def _encode_cls_l2")[1].split("def _load_gold_sets")[0])
+
+        import json as _json
+        nb = _json.loads((PROJECT_ROOT / "PolyVerity_Master.ipynb").read_text(encoding="utf-8"))
+        all_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+        self.assertIn("09_upgrade_pipeline_v4.py", all_src)
 
 
 if __name__ == "__main__":

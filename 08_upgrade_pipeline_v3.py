@@ -1153,7 +1153,7 @@ def tune_asymmetric_decisive_params(
     for max_k in (5, 8):
         k_eff = min(max_k, cal_probs.shape[1])
         for beta in (0.0, 0.25, 0.50, 0.75, 1.0):
-            for nei_ratio in (0.0, 0.75, 0.90, 1.0, 1.15):
+            for nei_ratio in (0.85, 0.95, 1.05, 1.15):
                 for g_sup in (0.25, 0.35, 0.45, 0.55, 0.65):
                     for g_ref in (0.20, 0.30, 0.40, 0.50, 0.60):
                         preds = _fast_asym_preds(cal_probs, cal_scores, g_sup, g_ref, beta, nei_ratio, k_eff)
@@ -1279,7 +1279,7 @@ def main(
     hard_neg_ratio: float = 0.05,
     s1_epochs: int = 2,
     backbone_name: str = VERIFIER_V3_MODEL_NAME,
-    v3_ens_weight: float = 0.60,
+    v3_ens_weight: float = 0.40,
 ) -> dict[str, Path]:
     mount_drive_if_colab()
     paths = ensure_dirs()
@@ -1519,19 +1519,20 @@ def main(
             progression_rows.append(_eval_row(f"8. V3+V2 Cross-Arch Ens ({w3:.2f}) top1", ens_test_per8[:, 0, :], full_test, ens_thresh_t1["threshold"]))
             progression_rows.append(_eval_row(f"9. V3+V2 Cross-Arch Ens ({w3:.2f}) Asym", ens_test_asym, full_test, ens_thresh_asym["threshold"]))
 
-            # Also print 50/50 reference diagnostic to verify robustness
-            ens50_test = 0.50 * v3_test_per8_probs + 0.50 * v2_test_per8_probs
-            _, ens50_asym = asymmetric_decisive_topk_aggregation(
-                ens50_test, test_rscores8,
-                gamma_sup=v3_asym_cfg["gamma_sup"], gamma_ref=v3_asym_cfg["gamma_ref"],
-                beta=v3_asym_cfg["beta"], nei_ratio=v3_asym_cfg["nei_ratio"], max_k=v3_asym_cfg["max_k"],
-            )
+            # Also print 50/50 and 35/65 reference diagnostics to verify robustness
             y_tmp = full_test["label"].astype(int).to_numpy()
-            print(
-                f"[V3-ENS50-DIAG] 50/50 Cross-Arch Ensemble Asym Test Acc="
-                f"{accuracy_score(y_tmp, ens50_asym.argmax(1)):.4f} | "
-                f"Macro-F1={f1_score(y_tmp, ens50_asym.argmax(1), average='macro'):.4f}"
-            )
+            for diag_w3 in (0.50, 0.35):
+                ens_d = diag_w3 * v3_test_per8_probs + (1.0 - diag_w3) * v2_test_per8_probs
+                _, ens_d_asym = asymmetric_decisive_topk_aggregation(
+                    ens_d, test_rscores8,
+                    gamma_sup=v3_asym_cfg["gamma_sup"], gamma_ref=v3_asym_cfg["gamma_ref"],
+                    beta=v3_asym_cfg["beta"], nei_ratio=v3_asym_cfg["nei_ratio"], max_k=v3_asym_cfg["max_k"],
+                )
+                print(
+                    f"[V3-ENS-DIAG] {int(diag_w3*100)}/{int((1-diag_w3)*100)} Cross-Arch Ensemble Asym Test Acc="
+                    f"{accuracy_score(y_tmp, ens_d_asym.argmax(1)):.4f} | "
+                    f"Macro-F1={f1_score(y_tmp, ens_d_asym.argmax(1), average='macro'):.4f}"
+                )
 
             best_deploy_probs = ens_test_asym
             best_deploy_label = f"v3_v2_ensemble_{int(round(w3 * 100))}_asym"
@@ -1627,7 +1628,7 @@ if __name__ == "__main__":
     parser.add_argument("--hard-neg-ratio", type=float, default=0.05, help="Gold-verified retrieval hard-negative ratio (default: 0.05)")
     parser.add_argument("--s1-epochs", type=int, default=2, help="Stage 1 epochs for XLM-RoBERTa-large (default: 2)")
     parser.add_argument("--backbone", type=str, default=VERIFIER_V3_MODEL_NAME, help="Clean V3 verifier backbone (default: FacebookAI/xlm-roberta-large)")
-    parser.add_argument("--ens-weight", type=float, default=0.60, help="Principled V3 weight in V3+V2 cross-architecture ensemble (default: 0.60)")
+    parser.add_argument("--ens-weight", type=float, default=0.40, help="Principled V3 weight in V3+V2 cross-architecture ensemble (default: 0.40)")
     args = parser.parse_args()
     main(
         force=args.force,
