@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import html
 import importlib
+import itertools
 import json
 import pickle
 import re
@@ -1123,9 +1124,32 @@ UI_TRANSLATIONS: dict[str, tuple[str, str, str]] = {
     "Translate": ("अनुवाद", "ترجمة", "Перевод"),
     "Dark mode": ("डार्क मोड", "الوضع الداكن", "Тёмная тема"),
     "Light mode": ("लाइट मोड", "الوضع الفاتح", "Светлая тема"),
-    "Sign in": ("साइन इन", "تسجيل الدخول", "Войти"),
-    "Liked posts": ("पसंद की गई पोस्ट", "المنشورات المعجب بها", "Понравившиеся"),
-    "More": ("और", "المزيد", "Ещё"),
+    "4-Language Stress Test": ("4-भाषा परीक्षण", "اختبار اللغات الأربع", "Тест на 4 языках"),
+    "Verdict Guide": ("निर्णय गाइड", "دليل الأحكام", "Гид по вердиктам"),
+    "Saved": ("सहेजे गए", "المحفوظات", "Сохранённое"),
+    "Removed from Saved": ("सहेजे गए से हटाया", "أُزيل من المحفوظات", "Удалено из сохранённого"),
+    "Only you can see what you've saved.": ("आपने जो सहेजा है उसे केवल आप देख सकते हैं।", "أنت وحدك ترى ما حفظته.",
+                                            "Сохранённое видите только вы."),
+    "post": ("पोस्ट", "منشور", "пост"),
+    "posts": ("पोस्ट", "منشورات", "постов"),
+    "Save posts to see them again": ("पोस्ट सहेजें और बाद में फिर देखें", "احفظ المنشورات لتراها مجددًا", "Сохраняйте посты, чтобы вернуться к ним"),
+    "Tap the bookmark under any post. Saved posts stay in this browser.": (
+        "किसी भी पोस्ट के नीचे बुकमार्क दबाएँ। सहेजी गई पोस्ट इसी ब्राउज़र में रहती हैं।",
+        "اضغط على الإشارة المرجعية أسفل أي منشور. تبقى المنشورات المحفوظة في هذا المتصفح.",
+        "Нажмите на закладку под постом. Сохранённое хранится в этом браузере."),
+    "Cross-Lingual Verification": ("बहुभाषी सत्यापन", "التحقق عبر اللغات", "Межъязыковая проверка"),
+    "PolyVerity": ("PolyVerity", "PolyVerity", "PolyVerity"),
+    "The retrieved evidence entails the claim.": ("मिला प्रमाण दावे की पुष्टि करता है।", "الدليل المسترجَع يؤكد الادعاء.",
+                                                  "Найденные доказательства подтверждают утверждение."),
+    "The retrieved evidence contradicts the claim.": ("मिला प्रमाण दावे का खंडन करता है।", "الدليل المسترجَع يناقض الادعاء.",
+                                                      "Найденные доказательства опровергают утверждение."),
+    "Related evidence, but it neither confirms nor contradicts.": ("संबंधित प्रमाण, पर न पुष्टि करता है न खंडन।",
+                                                                   "دليل ذو صلة، لكنه لا يؤكد ولا ينفي.",
+                                                                   "Есть связанные данные, но они не подтверждают и не опровергают."),
+    "Green and red are the only two opposing verdicts. The grey states mean PolyVerity is being careful instead of guessing.": (
+        "हरा और लाल ही दो विपरीत निर्णय हैं। धूसर स्थितियों का अर्थ है कि PolyVerity अनुमान लगाने के बजाय सावधानी बरत रहा है।",
+        "الأخضر والأحمر هما الحكمان المتعاكسان الوحيدان. الحالات الرمادية تعني أن PolyVerity يتحرّى الحذر بدل التخمين.",
+        "Зелёный и красный — единственные противоположные вердикты. Серые состояния означают, что PolyVerity осторожничает, а не угадывает."),
     "Language": ("भाषा", "اللغة", "Язык"),
     "fact-checking in 4 languages": ("4 भाषाओं में तथ्य जाँच", "تدقيق الحقائق بأربع لغات", "проверка фактов на 4 языках"),
     # composer
@@ -1349,12 +1373,36 @@ _ICONS = {
     "search": "<circle cx='11' cy='11' r='7'/><path d='m20.5 20.5-4.5-4.5'/>",
     "menu": "<path d='M4 6h16M4 12h16M4 18h16'/>",
     "logout": "<path d='M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10'/>",
+    "guide": "<path d='M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z'/><path d='M4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5'/><path d='M9 8h7M9 12h5'/>",
+    "close": "<path d='M6 6l12 12M18 6 6 18'/>",
+    "sun": "<circle cx='12' cy='12' r='4'/><path d='M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4'/>",
 }
 
 
 def _icon(name: str, cls: str = "") -> str:
     return (f"<svg class='ig-ic {cls}' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.9' "
             f"stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>{_ICONS[name]}</svg>")
+
+
+_LOGO_IDS = itertools.count()
+
+
+def _logo_mark(size: int = 34) -> str:
+    """PolyVerity emblem: four script nodes (EN/HI/AR/RU) converging on a verification check inside a hexagonal seal."""
+    gid = f"pvg{next(_LOGO_IDS)}"   # unique gradient id: a hidden copy (e.g. the rail on phones) must not blank the others
+    return (
+        f"<svg class='pv-mark' width='{size}' height='{size}' viewBox='0 0 40 40' aria-hidden='true'>"
+        f"<defs><linearGradient id='{gid}' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='#6c4cff'/>"
+        "<stop offset='.6' stop-color='#c13584'/><stop offset='1' stop-color='#fd7e14'/></linearGradient></defs>"
+        f"<path d='M20 2.5 35.2 11.25v17.5L20 37.5 4.8 28.75v-17.5z' fill='url(#{gid})'/>"
+        "<g stroke='#fff' stroke-width='1.4' stroke-linecap='round' fill='none' opacity='.55'>"
+        "<path d='M20 8.5c0 4 1.5 6.5 0 10'/><path d='M31 20c-4 0-6.5 1.5-10 0'/>"
+        "<path d='M20 31.5c0-4-1.5-6.5 0-10'/><path d='M9 20c4 0 6.5-1.5 10 0'/></g>"
+        "<g fill='#fff'><circle cx='20' cy='8' r='2.1'/><circle cx='32' cy='20' r='2.1'/><circle cx='20' cy='32' r='2.1'/>"
+        "<circle cx='8' cy='20' r='2.1'/></g>"
+        "<path d='M14.6 20.4l3.7 3.7 7.2-8.1' fill='none' stroke='#fff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>"
+        "</svg>"
+    )
 
 
 def _verified() -> str:
@@ -1444,7 +1492,7 @@ def _post_html(res: dict[str, Any], source_map: dict[str, str], *, kind: str, tr
         f"<div class='q' dir='{_dir(lang)}'>{html.escape(_quoted(_trim(res['claim'], 220), lang))}</div>"
         f"<div class='hint'>{_icon('eye')}<span>Double-tap to reveal the verdict</span></div>"
         f"<div class='burst'>{_sticker(verdict, 'big')}</div></div>"
-        f"<div class='ig-actions'><button class='ig-act like' aria-label='Like'>{_icon('heart')}</button>"
+        f"<div class='ig-actions'>"
         f"<button class='ig-act comment' aria-label='Evidence'>{_icon('comment')}</button>"
         f"<button class='ig-act share' aria-label='Copy' data-share='{html.escape(share_txt)}'>{_icon('share')}</button>"
         f"<button class='ig-reveal'>{_icon('eye')}<span>Reveal verdict</span></button>"
@@ -1471,7 +1519,7 @@ def _kb_post_html(p: dict[str, Any]) -> str:
         f"<div class='ig-kbm' style='background:{LANG_GRADIENT.get(lang, LANG_GRADIENT['en'])}'>"
         f"<span class='gl'>{LANG_GLYPH.get(lang, '')}</span><div class='kt'>{html.escape(topic)}</div>"
         f"<div class='kx' dir='{_dir(lang)}'>{html.escape(_trim(text, 160))}</div></div>"
-        f"<div class='ig-actions'><button class='ig-act like' aria-label='Like'>{_icon('heart')}</button>"
+        f"<div class='ig-actions'>"
         f"<button class='ig-act share' aria-label='Copy' data-share='{html.escape(text)}'>{_icon('share')}</button>"
         f"<button class='ig-act save' aria-label='Save'>{_icon('save')}</button></div>"
         f"<div class='ig-cap'><b>polyverity.archive</b> <span>One of the passages PolyVerity searches across languages.</span> "
@@ -1635,7 +1683,7 @@ UI_APP_JS = r"""
   const I18N = __I18N__;
   let LANG = 'en';
   const tr = s => (LANG === 'en' || !I18N[s]) ? s : (I18N[s][LANG] || s);
-  const KEEP = 'textarea, script, style, input, .ig-media .q, .ig-ev-t, .ig-ev-tr, .ig-kb, .ig-msg.me, .ig-slide .q, .ig-ml, .ig-tr-out .o, .ig-tr-out .src, .ig-chip, .ig-story .lbl, .ig-viewer .claim .q, .ig-viewer .evidence .e div, .ig-viewer .langs .q, .ig-hl, .ig-tile .t, .ig-me-name, .ig-hello';
+  const KEEP = 'textarea, script, style, input, .ig-media .q, .ig-ev-t, .ig-ev-tr, .ig-kb, .ig-msg.me, .ig-slide .q, .ig-ml, .ig-tr-out .o, .ig-tr-out .src, .ig-chip, .ig-story .lbl, .ig-viewer .claim .q, .ig-viewer .evidence .e div, .ig-viewer .langs .q, .pv-langs';
   function localizeText(n) {
     const p = n.parentElement; if (!p || p.closest(KEEP)) return;
     const cur = n.nodeValue.trim(); if (!cur) return;
@@ -1668,7 +1716,7 @@ UI_APP_JS = r"""
   window.pvSetLang = setLang;
 
   /* ---------- splash ---------- */
-  try { const su = JSON.parse(localStorage.getItem('pv-user') || 'null'); if (su) LANG = su.lang || 'en'; } catch (e) {}
+  try { LANG = localStorage.getItem('pv-lang') || 'en'; } catch (e) {}
   const splash = document.createElement('div'); splash.className = 'ig-splash';
   splash.innerHTML = "<div class='bx-tiles'><i>Aa</i><i>अ</i><i>ع</i><i>Я</i></div><div class='name'>PolyVerity</div><div class='from'>" + tr('fact-checking in 4 languages') + "</div>";
   document.body.appendChild(splash);
@@ -1682,153 +1730,58 @@ UI_APP_JS = r"""
   setTheme(savedDark); setTimeout(() => setTheme(document.body.classList.contains('ig-dark')), 600);
   document.addEventListener('click', e => { if (e.target.closest('.ig-theme')) { e.preventDefault(); setTheme(!document.body.classList.contains('ig-dark')); } });
 
-  /* ---------- profile sign-in: a username + preferred language, kept only in this browser (no password, no server) ---------- */
-  const HELLO = { en: 'Hi', hi: 'नमस्ते', ar: 'مرحبًا', ru: 'Привет' };
-  const getUser = () => { try { return JSON.parse(localStorage.getItem('pv-user') || 'null'); } catch (e) { return null; } };
-  const applyUser = u => {
-    setLang(u ? u.lang : 'en');
-    document.querySelectorAll('.ig-signout span').forEach(el => el.textContent = u ? 'Sign out' : 'Sign in');
-    document.querySelectorAll('.ig-me-name').forEach(el => el.textContent = u ? '@' + u.name : 'Sign in');
-    document.querySelectorAll('.ig-me-av').forEach(el => { el.textContent = u ? u.name[0].toUpperCase() : '?'; el.classList.toggle('on', !!u); });
-    document.querySelectorAll('.ig-hello').forEach(el => { el.textContent = u ? `${HELLO[u.lang] || 'Hi'}, @${u.name} 👋`.replace(' 👋', '') : '';
-      el.dir = u && u.lang === 'ar' ? 'rtl' : 'ltr'; });
-    document.querySelectorAll('.ig-post.fresh').forEach(tagPost);
-  };
-  const tagPost = p => {
-    const u = getUser(); const s = p.querySelector('.ig-post-h .s'); if (!s) return;
-    let by = p.querySelector('.ig-by'); if (!u) { if (by) by.remove(); return; }
-    if (!by) { by = document.createElement('div'); by.className = 'ig-by'; s.after(by); }
-    by.innerHTML = `<span>checked by</span> @${esc(u.name)}`;
-  };
-  const gate = document.createElement('div'); gate.className = 'ig-gate';
-  gate.innerHTML = `<div class='card'><div class='ig-logo'>PolyVerity</div>
-    <p class='lead'>Fact-check anything in English, हिन्दी, العربية or Русский.</p>
-    <input class='nm' maxlength='24' placeholder='Choose a username' autocomplete='off'>
-    <div class='lbl'>Your language</div>
-    <div class='langs'><button data-l='en'>English</button><button data-l='hi'>हिन्दी</button><button data-l='ar'>العربية</button><button data-l='ru'>Русский</button></div>
-    <button class='go'>Continue</button><button class='guest'>Continue as guest</button><button class='out'>Sign out</button>
-    <p class='note'>Your profile is saved only in this browser. No password and no account server.</p></div>`;
-  document.body.appendChild(gate);
-  let pickLang = 'en';
-  const pick = l => { pickLang = l; gate.querySelectorAll('.langs button').forEach(b => b.classList.toggle('on', b.dataset.l === l)); setLang(l); };
-  const openGate = (why) => { gate.querySelector('.lead').textContent = why || 'Fact-check anything in English, हिन्दी, العربية or Русский.'; const u = getUser(); gate.querySelector('.nm').value = u ? u.name : ''; pick(u ? u.lang : 'en');
-    gate.classList.toggle('signed', !!u); gate.classList.add('open'); setTimeout(() => gate.querySelector('.nm').focus(), 200); };
-  const closeGate = () => gate.classList.remove('open');
-  gate.querySelector('.langs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) pick(b.dataset.l); });
-  gate.querySelector('.go').addEventListener('click', () => {
-    const name = gate.querySelector('.nm').value.trim().replace(/^@/, '').replace(/[^\p{L}\p{N}_.]/gu, '').slice(0, 24);
-    if (!name) { gate.querySelector('.nm').classList.add('err'); setTimeout(() => gate.querySelector('.nm').classList.remove('err'), 600); return; }
-    try { localStorage.setItem('pv-user', JSON.stringify({ name, lang: pickLang })); } catch (e) {}
-    applyUser(getUser()); closeGate(); toast(tr('Welcome,') + ` @${name}`); renderProfile(); markLikes();
-  });
-  gate.querySelector('.nm').addEventListener('keydown', e => { if (e.key === 'Enter') gate.querySelector('.go').click(); });
-  gate.querySelector('.guest').addEventListener('click', () => { try { localStorage.setItem('pv-guest', '1'); } catch (e) {} closeGate(); setLang(pickLang); });
-  gate.querySelector('.out').addEventListener('click', () => { try { localStorage.removeItem('pv-user'); } catch (e) {} applyUser(null); closeGate(); toast('Signed out'); renderProfile(); markLikes(); window.igView('home'); });
-  document.addEventListener('click', e => { if (e.target.closest('.ig-me')) { e.preventDefault(); if (getUser()) window.igView('profile'); else openGate(); } });
-  const bootUser = () => { if (!document.querySelector('.ig-me')) return setTimeout(bootUser, 200);
-    applyUser(getUser()); let guest = false; try { guest = localStorage.getItem('pv-guest') === '1'; } catch (e) {}
-  };
-  bootUser();
-  new MutationObserver(() => document.querySelectorAll('.ig-post.fresh').forEach(p => { if (!p.querySelector('.ig-by') && getUser()) tagPost(p); }))
-    .observe(document.body, { childList: true, subtree: true });
+  /* ---------- interface language: EN / हि / ع / RU switcher in the header, remembered in this browser ---------- */
+  const pickLang = l => { setLang(l); try { localStorage.setItem('pv-lang', LANG); } catch (e) {}
+    document.querySelectorAll('[data-ui-lang]').forEach(b => b.classList.toggle('on', b.dataset.uiLang === LANG)); };
+  const bootLang = () => { if (!document.querySelector('[data-ui-lang]')) return setTimeout(bootLang, 200); pickLang(LANG); };
+  bootLang();
 
-  /* ---------- likes, past searches and the profile page (stored with the profile in this browser) ---------- */
-  const store = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem(k) || 'null'); localStorage.setItem(k, JSON.stringify(v)); } catch (e) { return null; } };
-  const ukey = k => { const u = getUser(); return u ? `pv-${k}-${u.name}` : null; };
-  const getLikes = () => (ukey('likes') && store(ukey('likes'))) || {};
-  const getHist = () => (ukey('hist') && store(ukey('hist'))) || [];
-  const markLikes = () => { const L = getLikes(); document.querySelectorAll('.ig-post[data-pid]').forEach(p => {
-    const b = p.querySelector('.ig-act.like'); if (b) b.classList.toggle('on', !!L[p.dataset.pid]); }); };
-  const snapshot = post => { const c = post.cloneNode(true); c.classList.remove('fresh', 'popping', 'ig-pending', 'seen'); c.classList.add('revealed');
-    c.querySelectorAll('.ig-by').forEach(x => x.remove()); return c.outerHTML; };
-  const toggleLike = (btn) => {
-    const post = btn.closest('.ig-post'); if (!post) return;
-    if (!getUser()) { openGate('Sign in to like posts and keep them on your profile.'); return; }
-    const L = getLikes(), id = post.dataset.pid;
-    if (L[id]) { delete L[id]; } else { L[id] = { id, html: snapshot(post), claim: post.dataset.claim, verdict: post.dataset.verdict,
-      color: post.dataset.color, lang: post.dataset.lang, ts: Date.now() }; }
-    store(ukey('likes'), L); markLikes(); renderProfile();
-    btn.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.35)' }, { transform: 'scale(1)' }], { duration: 380, easing: EASE });
-    if (L[id]) toast('Saved to your liked posts');
-  };
-  const remember = (text, verdict, color, lang) => {
-    if (!getUser() || !text) return;
-    const H = getHist().filter(h => h.text !== text); H.unshift({ text, verdict, color, lang, ts: Date.now() });
-    store(ukey('hist'), H.slice(0, 24)); renderProfile();
-  };
-  const GLYPH = { en: 'Aa', hi: 'अ', ar: 'ع', ru: 'Я' };
-  const scriptLang = t => /[ऀ-ॿ]/.test(t) ? 'hi' : /[؀-ۿ]/.test(t) ? 'ar' : /[Ѐ-ӿ]/.test(t) ? 'ru' : 'en';
-  function renderProfile() {
-    const root = document.getElementById('ig-profile-root'); if (!root) return;
-    const u = getUser();
-    if (!u) { root.innerHTML = `<div class='ig-card ig-prof-empty'><div class='ig-h1'>Your profile</div><p class='ig-sub'>Sign in to like posts and keep a history of your checks.</p><button class='ig-prof-btn go-signin'>Sign in</button></div>`; return; }
-    const L = Object.values(getLikes()).sort((a, b) => b.ts - a.ts), H = getHist();
-    const hl = H.length ? H.map((h, i) => `<button class='ig-hl' data-i='${i}' title='${esc(h.text)}'><span class='ring' style='background:${h.color || '#8e8e8e'}'></span>` +
-      `<span class='face'>${GLYPH[h.lang] || '?'}</span><span class='lbl'>${esc(h.text.slice(0, 14))}${h.text.length > 14 ? '…' : ''}</span></button>`).join('')
-      : `<div class='ig-hl-empty'>Your past searches will appear here as highlights.</div>`;
-    const grid = L.length ? L.map(l => `<button class='ig-tile' data-id='${esc(l.id)}' style='--vc:${l.color || '#8e8e8e'}'><span class='g g-${esc(l.lang)}'></span>` +
-      `<span class='t' dir='${l.lang === 'ar' ? 'rtl' : 'ltr'}'>${esc((l.claim || '').slice(0, 90))}</span><span class='v'>${esc(l.verdict || '')}</span></button>`).join('')
-      : `<div class='ig-grid-empty'>${'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 20.5s-7.5-4.6-9.2-9.3C1.6 7.7 4 4.5 7.3 4.5c2 0 3.6 1.1 4.7 2.8 1.1-1.7 2.7-2.8 4.7-2.8 3.3 0 5.7 3.2 4.5 6.7-1.7 4.7-9.2 9.3-9.2 9.3z"/></svg>'}<b>No liked posts yet</b><span>Tap ♥ on any post in your feed.</span></div>`;
-    root.innerHTML = `<div class='ig-prof'><div class='ig-prof-head'><span class='ig-prof-av'><span class='ring'></span><span class='face'>${esc(u.name[0].toUpperCase())}</span></span>` +
-      `<div class='meta'><div class='nm'>@${esc(u.name)}</div><div class='stats'><span><b>${H.length}</b> <i>checks</i></span><span><b>${L.length}</b> <i>liked</i></span></div>` +
-      `<div class='lang'>${esc({ en: 'English', hi: 'हिन्दी', ar: 'العربية', ru: 'Русский' }[u.lang] || '')}</div>` +
-      `<div class='btns'><button class='ig-prof-btn edit'>Edit profile</button></div></div></div>` +
-      `<div class='ig-hls'>${hl}</div><div class='ig-tabs'><span class='on'>♥ Liked</span></div><div class='ig-grid'>${grid}</div></div>`;
-  }
-  const modal = document.createElement('div'); modal.className = 'ig-modal'; modal.innerHTML = "<div class='inner'></div><button class='ig-modal-x' aria-label='Close'>×</button>";
-  document.body.appendChild(modal);
-  const openModal = id => { const l = getLikes()[id]; if (!l) return; modal.querySelector('.inner').innerHTML = l.html; markLikes(); modal.classList.add('open'); };
-  modal.addEventListener('click', e => { if (e.target === modal || e.target.closest('.ig-modal-x')) modal.classList.remove('open'); });
-  const recheck = text => {
-    window.igView('home');
-    const ta = document.querySelector('#ig-view-home .ig-composer textarea'), btn = document.querySelector('#ig-check-btn');
-    if (!ta || !btn) return;
-    ta.value = text; ta.dispatchEvent(new Event('input', { bubbles: true })); setTimeout(() => btn.click(), 120);
-  };
+  /* ---------- Verdict Guide drawer: opens from the header or the rail, closes with ×, backdrop or Esc ---------- */
+  const guide = open => document.body.classList.toggle('pv-guide-shown', open);
   document.addEventListener('click', e => {
-    const lk = e.target.closest('.ig-act.like'); if (lk) { e.stopImmediatePropagation(); toggleLike(lk); return; }
-    if (e.target.closest('.go-signin') || e.target.closest('.ig-prof-btn.edit')) { openGate(); return; }
-    const t = e.target.closest('.ig-tile'); if (t) { openModal(t.dataset.id); return; }
-    const h = e.target.closest('.ig-hl'); if (h) { const it = getHist()[+h.dataset.i]; if (it) recheck(it.text); return; }
-  }, true);
-  new MutationObserver(() => {
-    document.querySelectorAll('.ig-post.fresh:not(.logged)').forEach(p => { p.classList.add('logged'); remember(p.dataset.claim, p.dataset.verdict, p.dataset.color, p.dataset.lang); });
-    document.querySelectorAll('.ig-msg.bot:not(.logged)').forEach(b => { b.classList.add('logged'); const me = b.previousElementSibling;
-      const st = b.querySelector('.ig-sticker'); if (me && me.classList.contains('me') && st)
-        remember(me.textContent.trim(), st.querySelector('.w').textContent, getComputedStyle(st).getPropertyValue('--vc').trim(), scriptLang(me.textContent)); });
-    markLikes();
-  }).observe(document.body, { childList: true, subtree: true });
-
-  /* ---------- left rail: search, liked posts, More menu ---------- */
-  const moreMenu = () => document.querySelector('.ig-more-menu');
-  document.addEventListener('click', e => {
-    const more = e.target.closest('.ig-rail-more');
-    if (more) { e.preventDefault(); moreMenu() && moreMenu().classList.toggle('open'); return; }
-    if (!e.target.closest('.ig-more-menu') && moreMenu()) moreMenu().classList.remove('open');
-    if (e.target.closest('.ig-rail-search')) {
-      e.preventDefault(); window.igView('home');
-      setTimeout(() => { const ta = document.querySelector('#ig-view-home .ig-composer textarea');
-        if (ta) { ta.scrollIntoView({ behavior: 'smooth', block: 'center' }); ta.focus({ preventScroll: true }); } }, 120);
-      return;
-    }
-    if (e.target.closest('.ig-rail-likes')) { e.preventDefault(); if (getUser()) window.igView('profile'); else openGate('Sign in to like posts and keep them on your profile.'); return; }
-    if (e.target.closest('.ig-lang-btn')) { e.preventDefault(); moreMenu().classList.remove('open'); openGate(); return; }
-    if (e.target.closest('.ig-signout')) {
-      e.preventDefault(); moreMenu().classList.remove('open');
-      if (!getUser()) { openGate(); return; }
-      try { localStorage.removeItem('pv-user'); } catch (err) {}
-      applyUser(null); renderProfile(); markLikes(); toast('Signed out'); window.igView('home');
-    }
+    const l = e.target.closest('[data-ui-lang]'); if (l) { e.preventDefault(); pickLang(l.dataset.uiLang); return; }
+    if (e.target.closest('.pv-guide-open')) { e.preventDefault(); guide(true); return; }
+    if (e.target.closest('.pv-guide-close')) { e.preventDefault(); guide(false); }
   });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') guide(false); });
 
   /* ---------- views (Home / Messages / 4 Languages / Translate) ---------- */
+  /* ---------- Saved: bookmark any post, kept in this browser (like Instagram's Saved) ---------- */
+  const getSaved = () => { try { return JSON.parse(localStorage.getItem('pv-saved') || '{}') || {}; } catch (e) { return {}; } };
+  const putSaved = S => { try { localStorage.setItem('pv-saved', JSON.stringify(S)); } catch (e) {} };
+  const markSaved = () => { const S = getSaved();
+    document.querySelectorAll('.ig-post[data-pid]').forEach(p => { const b = p.querySelector('.ig-act.save'); if (b) b.classList.toggle('on', !!S[p.dataset.pid]); });
+    const n = Object.keys(S).length; document.querySelectorAll('.pv-saved-count').forEach(el => { el.textContent = n || ''; el.classList.toggle('show', n > 0); }); };
+  const snapshot = post => { const c = post.cloneNode(true); c.classList.remove('fresh', 'popping', 'ig-pending', 'seen', 'logged'); c.classList.add('revealed');
+    c.querySelectorAll('details').forEach(d => d.open = false); return c.outerHTML; };
+  function toggleSave(btn) {
+    const post = btn.closest('.ig-post'); if (!post || !post.dataset.pid) return;
+    const S = getSaved(), id = post.dataset.pid;
+    if (S[id]) { delete S[id]; toast('Removed from Saved'); } else { S[id] = { html: snapshot(post), ts: Date.now() }; toast('Saved'); }
+    putSaved(S); markSaved();
+    btn.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.3)' }, { transform: 'scale(1)' }], { duration: 340, easing: EASE });
+    if (document.getElementById('ig-view-saved')?.classList.contains('active')) renderSaved();
+  }
+  function renderSaved() {
+    const root = document.getElementById('pv-saved-root'); if (!root) return;
+    const items = Object.values(getSaved()).sort((a, b) => b.ts - a.ts);
+    root.innerHTML = `<div class='pv-saved-h'><div class='ig-h1'>Saved</div><p class='ig-sub'><span>Only you can see what you've saved.</span> ` +
+      `<b>${items.length}</b> <span>${items.length === 1 ? 'post' : 'posts'}</span></p></div>` +
+      (items.length ? `<div class='bx-feed pv-saved-feed'>${items.map(s => s.html).join('')}</div>`
+        : `<div class='pv-saved-empty'>${document.querySelector('.ig-act.save')?.innerHTML || ''}<b>Save posts to see them again</b>` +
+          `<span>Tap the bookmark under any post. Saved posts stay in this browser.</span></div>`);
+    markSaved();
+  }
+  new MutationObserver(() => { if (document.querySelector('.ig-post[data-pid] .ig-act.save:not(.chk)')) {
+    document.querySelectorAll('.ig-act.save:not(.chk)').forEach(b => b.classList.add('chk')); markSaved(); } })
+    .observe(document.body, { childList: true, subtree: true });
+
   window.igView = v => {
+    if (v === 'saved') renderSaved();
     document.querySelectorAll('.ig-view').forEach(el => el.classList.toggle('active', el.id === 'ig-view-' + v));
     document.querySelectorAll('[data-view]').forEach(el => el.classList.toggle('on', el.dataset.view === v));
     window.scrollTo({ top: 0, behavior: 'smooth' });
     if (v === 'chat') setTimeout(scrollChat, 50);
-    if (v === 'profile') renderProfile();
-    document.querySelectorAll('.ig-me').forEach(el => el.classList.toggle('on', v === 'profile'));
   };
   const scrollChat = () => { const c = document.querySelector('.ig-chat-scroll'); if (c) c.scrollTop = c.scrollHeight; };
 
@@ -1846,7 +1799,7 @@ UI_APP_JS = r"""
   document.addEventListener('click', e => {
     const nav = e.target.closest('[data-view]'); if (nav) { e.preventDefault(); window.igView(nav.dataset.view); return; }
     const rv = e.target.closest('.ig-reveal'); if (rv) { reveal(rv.closest('.ig-post')); return; }
-    const save = e.target.closest('.ig-act.save'); if (save) { save.classList.toggle('on'); return; }
+    const save = e.target.closest('.ig-act.save'); if (save) { toggleSave(save); return; }
     const com = e.target.closest('.ig-act.comment'); if (com) { const p = com.closest('.ig-post'); reveal(p); const d = p.querySelector('details'); if (d) d.open = !d.open; return; }
     const sh = e.target.closest('.ig-act.share'); if (sh) { navigator.clipboard && navigator.clipboard.writeText(sh.dataset.share || ''); toast('Copied — paste it anywhere'); return; }
     const dot = e.target.closest('.ig-carousel .dots i'); if (dot) { const tr = dot.closest('.ig-carousel').querySelector('.track'); tr.scrollTo({ left: tr.clientWidth * (+dot.dataset.i), behavior: 'smooth' }); return; }
@@ -2611,21 +2564,160 @@ body.ig-lang-ar .ig-media .burst { right: auto !important; left: 18px !important
   line-height: 1.8 !important; font-family: 'Noto Sans Arabic', var(--font) !important; }
 .ig-media .q[dir=rtl] { letter-spacing: 0 !important; }
 
-/* sticker legend: even badge column, one line each, padded inside its card */
-.ig-right .pv-bare > .ig-legend { padding: 16px 18px !important; display: grid !important; gap: 10px !important; border-radius: 24px; }
-.ig-right .ig-legend > div { display: grid !important; grid-template-columns: 158px 1fr; align-items: center; gap: 12px; }
-.ig-right .ig-legend .ig-sticker.small { width: 100%; justify-content: center; white-space: nowrap; box-sizing: border-box;
-  padding: 5px 8px !important; margin: 0 !important; }
-.ig-right .ig-legend .ig-sticker.small .w { font-size: 12px !important; letter-spacing: .3px; }
-.ig-right .ig-legend span:not(.ig-sticker):not(.i):not(.w):not(.p) { font-size: 14px; line-height: 1.3; }
+/* ===== cleanup: 4-view rail, header with logo + tools, Verdict Guide drawer (no right column) ===== */
+.ig-center { max-width: 900px !important; margin: 0 auto !important; width: 900px !important; flex: 0 1 900px !important; }
+.ig-card .form:has(.ig-radio), .ig-radio, .ig-radio > div, .ig-radio fieldset { background: transparent !important; border: none !important; box-shadow: none !important; }
+.ig-rail-logo { background: none !important; }
+.ig-rail-logo .pv-mark { display: block; filter: drop-shadow(0 6px 14px rgba(193,53,132,.35)); }
+.ig-left .ig-rail .ig-rail-bottom a.pv-guide-open { cursor: pointer; }
 
-.ig-right { max-width: 370px !important; min-width: 340px !important; }
-.ig-right .ig-legend > div { grid-template-columns: 146px 1fr !important; }
-.ig-right .ig-legend span:not(.ig-sticker):not(.i):not(.w):not(.p) { white-space: nowrap; }
+.pv-header { position: sticky; top: 0; z-index: 60; display: flex; align-items: center; gap: 14px; padding: 16px 2px 12px;
+  background: linear-gradient(var(--bg) 75%, transparent); }
+.pv-brand { display: flex; align-items: center; gap: 12px; cursor: pointer; text-decoration: none !important; }
+.pv-brand .wm b { display: block; font-size: 22px; font-weight: 700; letter-spacing: -.035em; line-height: 1.1;
+  background: linear-gradient(120deg,#6c4cff,#c13584 60%,#fd7e14); -webkit-background-clip: text; background-clip: text;
+  -webkit-text-fill-color: transparent; }
+.pv-brand .wm span { display: block; font-size: 12.5px; font-weight: 500; color: var(--ink-3) !important; letter-spacing: .01em; }
+.pv-tools { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.pv-langs { display: flex; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 3px; gap: 2px; }
+.pv-langs button { font: inherit; font-size: 13px; font-weight: 700; min-width: 34px; padding: 6px 8px; border: none; border-radius: 9px;
+  background: none; color: var(--ink-3); cursor: pointer; }
+.pv-langs button.on { background: linear-gradient(120deg,#6c4cff,#c13584); color: #fff !important; }
+.pv-icon-btn, .pv-guide-btn { font: inherit; display: inline-flex; align-items: center; gap: 8px; height: 40px; border-radius: 12px; cursor: pointer;
+  background: var(--card); border: 1px solid var(--line); color: var(--ink) !important; }
+.pv-icon-btn { width: 40px; justify-content: center; padding: 0; }
+.pv-guide-btn { padding: 0 14px; font-size: 14px; font-weight: 600; }
+.pv-icon-btn:hover, .pv-guide-btn:hover { border-color: #c13584; color: #c13584 !important; }
+.pv-icon-btn .ig-ic, .pv-guide-btn .ig-ic { width: 18px; height: 18px; }
+.pv-icon-btn .s, body.ig-dark .pv-icon-btn .m { display: none; }
+body.ig-dark .pv-icon-btn .s { display: block; }
 
-.ig-right .ig-legend > div { grid-template-columns: 136px 1fr !important; gap: 10px !important; }
-.ig-right .ig-legend span:not(.ig-sticker):not(.i):not(.w):not(.p) { white-space: normal !important; font-size: 13.5px !important; }
-.ig-right .ig-legend .ig-sticker.small .w { font-size: 11.5px !important; }
+.pv-backdrop { position: fixed; inset: 0; background: rgba(10,10,14,.42); opacity: 0; pointer-events: none; transition: opacity .25s ease; z-index: 190; }
+.pv-drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(420px, 92vw); background: var(--card); color: var(--ink);
+  border-left: 4px solid transparent; border-image: linear-gradient(180deg,#6c4cff,#c13584,#fd7e14) 1;
+  box-shadow: -18px 0 40px rgba(0,0,0,.18); transform: translateX(105%); transition: transform .34s cubic-bezier(.22,1,.36,1);
+  z-index: 200; padding: 22px; overflow-y: auto; }
+body.pv-guide-shown .pv-backdrop { opacity: 1; pointer-events: auto; }
+body.pv-guide-shown .pv-drawer { transform: none; }
+.pv-drawer .g-head { display: flex; align-items: center; justify-content: space-between; }
+.pv-drawer .g-head b { font-size: 22px; font-weight: 800; letter-spacing: -.02em; background: linear-gradient(120deg,#6c4cff,#c13584 60%,#fd7e14);
+  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; }
+.pv-drawer .g-x { width: 38px; height: 38px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg); color: var(--ink);
+  display: grid; place-items: center; cursor: pointer; }
+.pv-drawer .g-x:hover { color: #c13584; border-color: #c13584; }
+.pv-drawer .g-x .ig-ic { width: 18px; height: 18px; }
+.pv-drawer .g-sub { font-size: 14px; color: var(--ink-3); line-height: 1.55; margin: 10px 0 16px; }
+.pv-drawer .g-list { display: grid; gap: 10px; }
+.pv-drawer .g-row { display: grid; grid-template-columns: 150px 1fr; gap: 12px; align-items: center; padding: 12px; border: 1px solid var(--line);
+  border-radius: 16px; background: var(--bg); }
+.pv-drawer .g-row .ig-sticker.small { width: 100%; justify-content: center; white-space: nowrap; box-sizing: border-box; padding: 5px 8px !important;
+  margin: 0 !important; }
+.pv-drawer .g-row .ig-sticker.small .w { font-size: 11.5px !important; letter-spacing: .3px; }
+.pv-drawer .g-row .ig-sticker.small .p { display: none !important; }
+.pv-drawer .g-row b { display: block; font-size: 14.5px; color: var(--ink); }
+.pv-drawer .g-row span:not(.ig-sticker):not(.i):not(.w):not(.p) { font-size: 13.5px; color: var(--ink-3); line-height: 1.45; }
+body.ig-lang-ar .pv-drawer { direction: rtl; text-align: right; }
+/* text boxes: only the inner field draws its rounded shape (no grey square Gradio corners behind it) */
+.ig-composer, .ig-input, .ig-chat-in { background: transparent !important; border: none !important; box-shadow: none !important; }
+.ig-composer *:not(textarea):not(input), .ig-input *:not(textarea):not(input), .ig-chat-in *:not(textarea):not(input) {
+  background: transparent !important; border-color: transparent !important; box-shadow: none !important; }
+.form:has(> .ig-composer), .form:has(> .ig-input), .form:has(> .ig-chat-in) { background: transparent !important; border: none !important;
+  box-shadow: none !important; }
+.ig-chat-in textarea { white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis; }
+
+/* Saved tab */
+.ig-rail a { position: relative; }
+.pv-saved-count { position: absolute; top: 4px; right: 4px; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 9px; font-style: normal;
+  font-size: 10.5px; font-weight: 800; line-height: 17px; text-align: center; color: #fff !important; background: linear-gradient(120deg,#c13584,#fd7e14);
+  display: none; pointer-events: none; }
+.pv-saved-count.show { display: block; }
+.pv-saved-h { background: var(--card); border: 1px solid var(--line); border-radius: 28px; padding: 22px 24px; margin-bottom: 16px; }
+.pv-saved-h .ig-sub { margin: 4px 0 0 !important; } .pv-saved-h .ig-sub b { color: #c13584; }
+.pv-saved-empty { display: grid; justify-items: center; text-align: center; gap: 8px; padding: 56px 20px; border: 2px dashed var(--line);
+  border-radius: 28px; color: var(--ink-3); }
+.pv-saved-empty .ig-ic { width: 52px; height: 52px; padding: 12px; border: 2px solid var(--ink); border-radius: 50%; color: var(--ink); }
+.pv-saved-empty b { font-size: 20px; color: var(--ink); } .pv-saved-empty span { font-size: 14.5px; max-width: 420px; }
+.ig-act.save.on .ig-ic { fill: currentColor; }
+.pv-saved-feed .ig-post { opacity: 1 !important; display: block !important; }
+
+/* beat the older global button styles (light grey fill) in both themes */
+.pv-header .pv-langs button { background: transparent !important; color: var(--ink-3) !important; box-shadow: none !important; }
+.pv-header .pv-langs button.on { background: linear-gradient(120deg,#6c4cff,#c13584) !important; color: #fff !important; }
+.pv-header .pv-icon-btn, .pv-header .pv-guide-btn, .pv-drawer .g-x { background: var(--card) !important; color: var(--ink) !important;
+  border: 1px solid var(--line) !important; box-shadow: none !important; }
+.pv-header .pv-icon-btn *, .pv-header .pv-guide-btn *, .pv-drawer .g-x * { color: inherit !important; }
+.pv-header .pv-icon-btn:hover, .pv-header .pv-guide-btn:hover, .pv-drawer .g-x:hover { border-color: #c13584 !important; color: #c13584 !important; }
+.pv-header .pv-langs { background: var(--card) !important; }
+@media (max-width: 760px) { .pv-brand .wm span, .pv-guide-btn span { display: none; } .pv-guide-btn { width: 40px; padding: 0; justify-content: center; } }
+
+/* =====================================================================
+   PHONES + TABLETS (≤1000px): full-width column, Instagram-style bottom tab bar
+   ===================================================================== */
+@media (max-width: 1000px) {
+  html, body { overflow-x: hidden !important; }
+  .gradio-container { padding: 0 12px 96px 12px !important; max-width: 100vw !important; }
+  .ig-shell { display: block !important; }
+  .ig-center { width: 100% !important; max-width: 100% !important; flex: 1 1 auto !important; margin: 0 !important; min-width: 0 !important; }
+  .ig-center > *, .ig-view, .ig-view > *, .ig-card, .bx-feed, .ig-post { max-width: 100% !important; min-width: 0 !important; box-sizing: border-box !important; }
+
+  /* bottom tab bar: 5 tabs in one row (Verdict Guide lives in the header on phones) */
+  .ig-left { position: fixed !important; left: 10px !important; right: 10px !important; bottom: 10px !important; top: auto !important;
+    width: auto !important; min-width: 0 !important; max-width: none !important; height: 64px !important; border-radius: 22px !important;
+    z-index: 120 !important; padding: 0 !important; }
+  .ig-left > *, .ig-left .pv-bare, .ig-left .pv-bare > div { height: 100% !important; }
+  .ig-left .ig-rail { display: flex !important; flex-direction: row !important; align-items: center !important; height: 64px !important;
+    padding: 0 8px !important; gap: 0 !important; }
+  .ig-left .ig-rail-logo, .ig-left .ig-rail-bottom, .ig-left .ig-rail .tip { display: none !important; }
+  .ig-left .ig-rail-main { display: flex !important; flex-direction: row !important; flex: 1 !important; justify-content: space-around !important;
+    align-items: center !important; margin: 0 !important; gap: 0 !important; height: 64px !important; }
+  .ig-left .ig-rail-main a { width: 48px !important; height: 48px !important; margin: 0 !important; display: grid !important; place-items: center !important; }
+  .ig-left .ig-rail-main a .ig-ic { width: 24px !important; height: 24px !important; }
+
+  /* header: logo + name on the left, compact tools on the right */
+  .pv-header { gap: 8px; padding: 10px 0 8px; }
+  .pv-brand { gap: 8px; min-width: 0; } .pv-brand .pv-mark { width: 32px; height: 32px; }
+  .pv-brand .wm b { font-size: 18px; } .pv-brand .wm span { display: none; }
+  .pv-tools { gap: 6px; }
+  .pv-header .pv-langs { padding: 2px; } .pv-header .pv-langs button { min-width: 28px; padding: 5px 5px; font-size: 12px; }
+  .pv-header .pv-icon-btn, .pv-header .pv-guide-btn { width: 36px !important; height: 36px !important; padding: 0 !important; justify-content: center; }
+  .pv-header .pv-guide-btn span { display: none; }
+
+  /* stories, hero, chips */
+  .ig-stories { gap: 12px !important; padding: 4px 0 8px !important; }
+  .ig-story { min-width: 70px !important; width: 70px !important; }
+  .ig-story .ig-av, .ig-story .ig-av.lg { width: 66px !important; height: 66px !important; }
+  .ig-story .lbl { max-width: 70px !important; font-size: 11.5px !important; }
+  .bx-hero { padding: 18px !important; border-radius: 26px !important; }
+  .ig-h1 { font-size: 34px !important; line-height: 1.1 !important; }
+  .ig-sub { font-size: 14.5px !important; }
+  .ig-chips { display: grid !important; grid-template-columns: 1fr 1fr !important; gap: 8px !important; }
+  .ig-chips > button, .ig-chip { width: 100% !important; min-width: 0 !important; font-size: 13px !important; padding: 8px 10px !important; white-space: normal !important; }
+
+  /* posts */
+  .ig-media { min-height: 300px !important; padding: 20px !important; }
+  .ig-media .q { font-size: 21px !important; line-height: 1.35 !important; }
+  .ig-post.revealed .ig-media { padding-top: 132px !important; }
+  .ig-sticker.big { padding: 8px 14px !important; } .ig-sticker.big .i { font-size: 24px !important; }
+  .ig-sticker.big .w { font-size: 18px !important; } .ig-sticker.big .p { font-size: 12px !important; }
+  .ig-media .burst { top: 12px !important; right: 12px !important; }
+  body.ig-lang-ar .ig-media .burst { left: 12px !important; right: auto !important; }
+  .ig-cap, .ig-meter, .ig-sigs, .ig-ml-row, .ig-comments { padding-left: 14px !important; padding-right: 14px !important; }
+  .ig-ml-row { grid-template-columns: 1fr !important; }
+  .ig-actions { padding: 8px 10px !important; }
+
+  /* messages, stress test, translate */
+  .ig-chat-scroll { height: 46vh !important; }
+  #ig-view-chat .ig-chips { display: flex !important; flex-wrap: nowrap !important; overflow-x: auto !important; scrollbar-width: none; padding-bottom: 4px; }
+  #ig-view-chat .ig-chips::-webkit-scrollbar { display: none; }
+  #ig-view-chat .ig-chips > button { flex: 0 0 auto !important; width: auto !important; white-space: nowrap !important; }
+  .ig-msg .b, .ig-msg > div:last-child { max-width: 86% !important; }
+  .bx-lgrid { grid-template-columns: 1fr !important; padding: 10px !important; }
+  .ig-radio .wrap { flex-wrap: wrap !important; gap: 6px !important; }
+  .pv-drawer { width: 100vw !important; padding: 18px !important; }
+  .pv-drawer .g-row { grid-template-columns: 1fr !important; gap: 8px !important; }
+  .pv-drawer .g-row .ig-sticker.small { width: auto !important; justify-self: start; }
+}
+@media (max-width: 380px) { .pv-brand .wm { display: none; } }
 """
 
 
@@ -2724,28 +2816,44 @@ def build_gradio_app(engine: Any) -> Any:
     # slim icon rail fixed to the left edge (bottom tab bar on phones); labels appear on hover
     nav = (
         "<nav class='ig-rail' aria-label='Main'>"
-        "<a class='ig-rail-logo' data-view='home' aria-label='PolyVerity'><span class='mk'>✓</span><span class='tip'>PolyVerity</span></a>"
+        f"<a class='ig-rail-logo' data-view='home' aria-label='PolyVerity'>{_logo_mark(38)}<span class='tip'>PolyVerity</span></a>"
         "<div class='ig-rail-main'>"
         f"<a data-view='home' class='on' aria-label='Home'>{_icon('home')}<span class='tip'>Home</span></a>"
         f"<a data-view='chat' aria-label='Messages'>{_icon('share')}<span class='tip'>Messages</span></a>"
-        f"<a data-view='world' aria-label='4 Languages'>{_icon('globe')}<span class='tip'>4 Languages</span></a>"
+        f"<a data-view='world' aria-label='4-Language Stress Test'>{_icon('globe')}<span class='tip'>4-Language Stress Test</span></a>"
         f"<a data-view='translate' aria-label='Translate'>{_icon('translate')}<span class='tip'>Translate</span></a>"
-        f"<a class='ig-rail-likes' aria-label='Liked posts'>{_icon('heart')}<span class='tip'>Liked posts</span></a>"
-        "<a class='ig-me' aria-label='Profile'><span class='ig-me-av'>?</span><span class='tip ig-me-name'>Sign in</span></a>"
+        f"<a data-view='saved' aria-label='Saved'>{_icon('save')}<i class='pv-saved-count'></i><span class='tip'>Saved</span></a>"
         "</div>"
-        f"<div class='ig-rail-bottom'><a class='ig-rail-more' aria-label='More'>{_icon('menu')}<span class='tip'>More</span></a></div>"
-        "<div class='ig-more-menu'>"
-        f"<a class='ig-theme' role='button'>{_icon('moon')}<span>Dark mode</span></a>"
-        f"<a class='ig-lang-btn' role='button'>{_icon('translate')}<span>Language</span></a>"
-        f"<a class='ig-signout' role='button'>{_icon('logout')}<span>Sign in</span></a>"
-        "</div></nav>"
+        f"<div class='ig-rail-bottom'><a class='pv-guide-open' aria-label='Verdict Guide'>{_icon('guide')}<span class='tip'>Verdict Guide</span></a></div>"
+        "</nav>"
     )
-    legend = "".join(f"<div>{_sticker(k, 'small')}<span>{VERDICT_PLAIN[k]}</span></div>"
-                     for k in ("Supports", "Refutes", "Not Enough Info", ABSTAIN_LABEL, NO_EVIDENCE_LABEL))
-    side = (
-        f"<div class='ig-profile'>{_avatar('en', 'lg')}<div><div class='u'>polyverity {_verified()}</div>"
-        "<div class='s'>Cross-lingual fact-checking<br>English · हिन्दी · العربية · Русский</div></div></div>"
-        f"<div class='ig-side-h'>What the stickers mean</div><div class='ig-legend'>{legend}</div>"
+    tau = float(getattr(engine, "default_threshold", 0.0))
+    guide_items = (
+        ("Supports", "The retrieved evidence entails the claim."),
+        ("Refutes", "The retrieved evidence contradicts the claim."),
+        ("Not Enough Info", "Related evidence, but it neither confirms nor contradicts."),
+        (ABSTAIN_LABEL, f"Calibrated confidence is below the {tau:.0%} threshold, so no firm verdict."),
+        (NO_EVIDENCE_LABEL, f"No evidence passes the {MIN_EVIDENCE_SIMILARITY:.2f} relevance gate, so PolyVerity does not guess."),
+    )
+    guide_rows = "".join(f"<div class='g-row'>{_sticker(k, 'small')}<div><b>{VERDICT_PLAIN[k]}</b><span>{d}</span></div></div>"
+                         for k, d in guide_items)
+    guide = (
+        "<div class='pv-backdrop pv-guide-close'></div>"
+        "<aside class='pv-drawer' aria-label='Verdict Guide'>"
+        f"<div class='g-head'><b>Verdict Guide</b><button class='g-x pv-guide-close' aria-label='Close'>{_icon('close')}</button></div>"
+        "<p class='g-sub'>Green and red are the only two opposing verdicts. The grey states mean PolyVerity is being careful "
+        f"instead of guessing.</p><div class='g-list'>{guide_rows}</div></aside>"
+    )
+    header = (
+        f"<header class='pv-header'><a class='pv-brand' data-view='home'>{_logo_mark(40)}<div class='wm'><b>PolyVerity</b>"
+        "<span>Cross-Lingual Verification</span></div></a>"
+        "<div class='pv-tools'>"
+        "<div class='pv-langs' role='group' aria-label='Interface language'>"
+        "<button data-ui-lang='en'>EN</button><button data-ui-lang='hi'>हि</button>"
+        "<button data-ui-lang='ar'>ع</button><button data-ui-lang='ru'>RU</button></div>"
+        f"<button class='pv-icon-btn ig-theme' aria-label='Dark mode' title='Dark mode'>{_icon('moon', 'm')}{_icon('sun', 's')}</button>"
+        f"<button class='pv-guide-btn pv-guide-open'>{_icon('guide')}<span>Verdict Guide</span></button>"
+        "</div></header>"
     )
     examples = CURATED_DEMO_CLAIMS[:4]
 
@@ -2753,18 +2861,22 @@ def build_gradio_app(engine: Any) -> Any:
     blocks_kwargs = _supported_kwargs(gr.Blocks.__init__, title="PolyVerity — Is it true?", head=UI_FONTS_HEAD, js=app_js)
     with gr.Blocks(**blocks_kwargs) as demo:
         # CSS is injected through an HTML block so it works the same on Gradio 5 and 6.
-        gr.HTML(f"<style>{UI_CSS}</style>", elem_classes=["pv-bare"])
+        gr.HTML(f"<style>{UI_CSS}</style>{guide}", elem_classes=["pv-bare"])
         posts_state, chat_state = gr.State([]), gr.State([])
+        # the model's calibrated defaults (no settings panel shown to visitors)
+        thresh_slider = gr.State(float(engine.default_threshold))
+        min_ev_slider = gr.State(float(MIN_EVIDENCE_SIMILARITY))
         with gr.Row(elem_classes=["ig-shell"]):
             with gr.Column(elem_classes=["ig-left"], scale=0, min_width=76):
                 gr.HTML(nav, elem_classes=["pv-bare"])
 
             with gr.Column(elem_classes=["ig-center"], scale=1, min_width=0):
+                gr.HTML(header, elem_classes=["pv-bare"])
                 # ---------------- Home: stories + composer + feed ----------------
                 with gr.Column(elem_id="ig-view-home", elem_classes=["ig-view", "active"]):
                     gr.HTML(_stories_bar_html(stories), elem_classes=["pv-bare"])
                     with gr.Column(elem_classes=["ig-card", "bx-hero"]):
-                        gr.HTML("<div class='ig-hello'></div><div class='ig-h1'>Is it true?</div><p class='ig-sub'>Check any claim in English, हिन्दी, العربية "
+                        gr.HTML("<div class='ig-h1'>Is it true?</div><p class='ig-sub'>Check any claim in English, हिन्दी, العربية "
                                 "or Русский. Your check appears as a new post.</p>", elem_classes=["pv-bare"])
                         claim_box = gr.Textbox(lines=2, show_label=False, label="Claim", elem_classes=["ig-composer"],
                                                placeholder="Paste a claim or a forwarded message…")
@@ -2774,9 +2886,9 @@ def build_gradio_app(engine: Any) -> Any:
                     user_feed = gr.HTML(elem_classes=["pv-bare"])
                     gr.HTML(base_feed_html, elem_classes=["pv-bare"])
 
-                # ---------------- Profile: liked posts + highlights of past searches (kept in this browser) ----------------
-                with gr.Column(elem_id="ig-view-profile", elem_classes=["ig-view"]):
-                    gr.HTML("<div id='ig-profile-root'></div>", elem_classes=["pv-bare"])
+                # ---------------- Saved: bookmarked posts (kept in this browser) ----------------
+                with gr.Column(elem_id="ig-view-saved", elem_classes=["ig-view"]):
+                    gr.HTML("<div id='pv-saved-root'></div>", elem_classes=["pv-bare"])
 
                 # ---------------- Messages: chat with PolyVerity ----------------
                 with gr.Column(elem_id="ig-view-chat", elem_classes=["ig-view", "ig-card"]):
@@ -2817,12 +2929,6 @@ def build_gradio_app(engine: Any) -> Any:
                     tr_out = gr.HTML(elem_classes=["pv-bare"])
                     tr_state = gr.State("")
                     tr_check_btn = gr.Button("Fact-check this translation", elem_classes=["ig-btn", "grad"])
-
-            with gr.Column(elem_classes=["ig-right"], scale=0, min_width=280):
-                gr.HTML(side, elem_classes=["pv-bare"])
-                # the model's calibrated defaults (no settings panel shown to visitors)
-                thresh_slider = gr.State(float(engine.default_threshold))
-                min_ev_slider = gr.State(float(MIN_EVIDENCE_SIMILARITY))
 
         # -------------------------------- wiring --------------------------------
         check_btn.click(run_check, [claim_box, thresh_slider, min_ev_slider, posts_state], [user_feed, posts_state, claim_box])
