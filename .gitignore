@@ -41,6 +41,7 @@ Thumbs.db
 # Internal Team Notes & Local Backups (Local Only)
 docs/TEAMMATE_HANDOFF.md
 *_backup.ipynb
+ui_mockups/
 
 # Keep Lightweight Evaluation Outputs & Demo Cache in results/
 !results/

@@ -743,6 +743,46 @@ class TestPolyVeritySmoke(unittest.TestCase):
         all_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
         self.assertIn("09_upgrade_pipeline_v4.py", all_src)
 
+    def test_v4_demo_engine_and_frontend_contract(self) -> None:
+        self.assertTrue(hasattr(config, "DenseBGEV4Encoder"))
+        demo_mod = _load_module("05_gradio_demo.py")
+
+        # 1) Stub engine runs on V4 contract, populates all 6 curated claims, and exposes raw -> calibrated fields
+        stub = demo_mod.StubPolyVerityEngine()
+        self.assertEqual(stub.verifier_version, "v4-stub")
+        self.assertIn("V4", stub.model_badge)
+        self.assertEqual(len(stub.demo_cache["tab1"]), len(demo_mod.CURATED_DEMO_CLAIMS))
+        demo_mod.run_self_test(stub)
+
+        hindi_res = stub.fact_check(demo_mod.CURATED_DEMO_CLAIMS[0]["claim"])
+        self.assertIn("raw_probabilities", hindi_res)
+        self.assertIn("temperature", hindi_res)
+        self.assertEqual(hindi_res["verifier_version"], "v4-stub")
+
+        # 2) require_v4=True refuses to silently fall back to V1/V2 when V4 checkpoints are absent
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_paths = config.get_paths(tmp)
+            with self.assertRaises(FileNotFoundError) as ctx:
+                demo_mod.LivePolyVerityEngine(paths=tmp_paths, use_cache=False, require_v4=True)
+            self.assertIn("V4", str(ctx.exception))
+
+        # 3) Verify 05_gradio_demo.py wires V4 retriever/index/verifier & Purple Penguins gate chip
+        demo_src = (PROJECT_ROOT / "05_gradio_demo.py").read_text(encoding="utf-8")
+        for token in (
+            "faiss_index_v4",
+            "bge_v4_dir",
+            "mdeberta_v4_dir",
+            "DenseBGEV4Encoder",
+            "asymmetric_decisive_topk_aggregation",
+            "CURATED_DEMO_CLAIMS[5]",
+        ):
+            self.assertIn(token, demo_src)
+
+        import json as _json
+        nb = _json.loads((PROJECT_ROOT / "PolyVerity_Master.ipynb").read_text(encoding="utf-8"))
+        cell21_src = "".join(nb["cells"][21].get("source", []))
+        self.assertIn("require_v4=True", cell21_src)
+
 
 if __name__ == "__main__":
     unittest.main()

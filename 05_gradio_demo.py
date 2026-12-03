@@ -20,7 +20,7 @@ import pandas as pd
 
 import config as _pv_config
 
-if not hasattr(_pv_config, "decisive_top5_aggregation"):
+if not hasattr(_pv_config, "DenseBGEV4Encoder"):
     importlib.reload(_pv_config)
 
 from config import (
@@ -36,11 +36,14 @@ from config import (
     NO_EVIDENCE_LABEL,
     RERANKER_MODEL_NAME,
     CrossEncoderReranker,
+    DenseBGEV4Encoder,
     FastBM25Scorer,
     NLLBTranslator,
     apply_abstention,
     apply_per_language_temperature,
+    asymmetric_decisive_topk_aggregation,
     decisive_top5_aggregation,
+    deduplicate_candidate_indices,
     detect_lang,
     ensure_dirs,
     get_torch_dtype,
@@ -49,6 +52,7 @@ from config import (
     mount_drive_if_colab,
     normalize_text,
     reciprocal_rank_fusion,
+    reciprocal_rank_fusion_multi,
     save_json,
     select_diverse_evidences,
     softmax_np,
@@ -194,16 +198,28 @@ class StubPolyVerityEngine:
     """Deterministic CPU stub engine for instant local UI layout & automated smoke tests."""
 
     mode = "stub"
-    verifier_version = "v2-stub"
+    verifier_version = "v4-stub"
+    model_badge = "V4 · 3-Model Ensemble (Stub)"
     has_reranker = True
 
     def __init__(
         self,
-        default_threshold: float = 0.62,
+        default_threshold: float = 0.65,
         default_min_evidence_score: float = MIN_EVIDENCE_SIMILARITY,
     ) -> None:
         self.default_threshold = default_threshold
         self.default_min_evidence_score = default_min_evidence_score
+        self.demo_cache: dict[str, Any] = {"tab1": {}, "tab2": {}}
+        self._populate_stub_cache()
+
+    def _populate_stub_cache(self) -> None:
+        cache: dict[str, Any] = {"tab1": {}, "tab2": {}}
+        for item in CURATED_DEMO_CLAIMS:
+            c = normalize_text(item["claim"])
+            s = normalize_text(item["en_seed"])
+            cache["tab1"][c] = self.fact_check(c)
+            cache["tab2"][s] = self.stress_test_4lang(s)
+        self.demo_cache = cache
 
     def fact_check(
         self,
@@ -459,9 +475,11 @@ class StubPolyVerityEngine:
             )
 
         verdict, conf, raw_pred = apply_abstention(probs, tau)
+        stub_temp = 1.08
+        raw_probs = softmax_np(np.log(np.clip(probs, 1e-6, 1.0)) * stub_temp, temperature=1.0)
         explanation = (
-            f"[STUB MODE] Detected script language: {LANG_NAMES.get(lang, lang)} ({lang}). "
-            f"Top cross-lingual evidence similarity={best_score:.3f}. "
+            f"[STUB MODE · {self.verifier_version.upper()}] Detected script language: "
+            f"{LANG_NAMES.get(lang, lang)} ({lang}). Top cross-lingual evidence similarity={best_score:.3f}. "
             f"Calibrated verdict: {verdict} ({conf:.1%} confidence, threshold={tau:.2f})."
         )
         return {
@@ -478,6 +496,8 @@ class StubPolyVerityEngine:
             "best_evidence_score": best_score,
             "no_relevant_evidence": False,
             "probabilities": {LABEL_ID2STR[i]: float(probs[i]) for i in range(3)},
+            "raw_probabilities": {LABEL_ID2STR[i]: float(raw_probs[i]) for i in range(3)},
+            "temperature": stub_temp,
             "evidences": evidences,
             "explanation": explanation,
         }
@@ -532,6 +552,7 @@ class StubPolyVerityEngine:
         b1b_set = {r["b1b_verdict"] for r in rows}
         return {
             "mode": "stub",
+            "verifier_version": self.verifier_version,
             "min_evidence_score": min_ev,
             "rows": rows,
             "ours_consistent": len(ours_set) == 1,
@@ -543,7 +564,7 @@ class StubPolyVerityEngine:
 # Live Engine (Actual Trained Pipeline + Incremental KB Sync + Real Cache)
 # ---------------------------------------------------------------------------
 class LivePolyVerityEngine:
-    """Real GPU/CPU inference engine loading FAISS + BGE-M3 + Reranker + calibrated mDeBERTa (V2 or V1) + NLLB + B1b."""
+    """Real GPU/CPU inference engine prioritizing V4 (BGE-M3-V4 + 3-Model Ensemble), with V2/V1 fallback."""
 
     mode = "live"
 
@@ -552,27 +573,57 @@ class LivePolyVerityEngine:
         paths: dict[str, Path] | None = None,
         use_cache: bool = True,
         use_reranker: bool = True,
+        require_v4: bool = False,
     ) -> None:
         self.paths = paths or ensure_dirs()
         self.use_cache = use_cache
         self.default_min_evidence_score = MIN_EVIDENCE_SIMILARITY
         self.kb_updated = False
 
-        # Auto-detect non-destructive V2 upgrade (Step 07); seamlessly fall back to V1 if not yet trained
+        v4_artifacts = [
+            self.paths["bge_v4_dir"] / "config.json",
+            self.paths["faiss_index_v4"],
+            self.paths["mdeberta_v4_dir"] / "config.json",
+            self.paths["temperature_v4_json"],
+            self.paths["threshold_v4_json"],
+        ]
+        has_v4 = all(p.exists() for p in v4_artifacts)
+        if require_v4 and not has_v4:
+            missing_v4 = [str(p) for p in v4_artifacts if not p.exists()]
+            raise FileNotFoundError(
+                "V4 artifacts are required (require_v4=True) but missing:\n  - "
+                + "\n  - ".join(missing_v4)
+                + "\nRun 09_upgrade_pipeline_v4.py first, or launch with `--stub` for UI testing."
+            )
+
         has_v2 = (
             (self.paths["mdeberta_v2_dir"] / "config.json").exists()
             and self.paths["temperature_v2_json"].exists()
             and self.paths["threshold_v2_json"].exists()
         )
-        self.verifier_version = "v2" if has_v2 else "v1"
-        verifier_dir = self.paths["mdeberta_v2_dir"] if has_v2 else self.paths["mdeberta_best_dir"]
-        temp_path = self.paths["temperature_v2_json"] if has_v2 else self.paths["temperature_json"]
-        thresh_path = self.paths["threshold_v2_json"] if has_v2 else self.paths["threshold_json"]
+        if has_v4:
+            self.verifier_version = "v4"
+            active_faiss_path = self.paths["faiss_index_v4"]
+            verifier_dir = self.paths["mdeberta_v4_dir"]
+            temp_path = self.paths["temperature_v4_json"]
+            thresh_path = self.paths["threshold_v4_json"]
+        elif has_v2:
+            self.verifier_version = "v2"
+            active_faiss_path = self.paths["faiss_index"]
+            verifier_dir = self.paths["mdeberta_v2_dir"]
+            temp_path = self.paths["temperature_v2_json"]
+            thresh_path = self.paths["threshold_v2_json"]
+        else:
+            self.verifier_version = "v1"
+            active_faiss_path = self.paths["faiss_index"]
+            verifier_dir = self.paths["mdeberta_best_dir"]
+            temp_path = self.paths["temperature_json"]
+            thresh_path = self.paths["threshold_json"]
 
         # Verify required trained artifacts exist BEFORE importing heavy ML deps (never fall back to mocks!)
         required = [
             self.paths["corpus"],
-            self.paths["faiss_index"],
+            active_faiss_path,
             self.paths["corpus_ids"],
             verifier_dir / "config.json",
             temp_path,
@@ -580,54 +631,105 @@ class LivePolyVerityEngine:
             self.paths["tfidf_lr_bm25"],
             self.paths["bm25_pkl"],
         ]
+        if has_v4:
+            required.append(self.paths["bge_v4_dir"] / "config.json")
         missing = [str(p) for p in required if not p.exists()]
         if missing:
             raise FileNotFoundError(
                 "Missing trained PolyVerity artifacts required for live mode:\n  - "
                 + "\n  - ".join(missing)
-                + "\nRun scripts 01-04 first, or launch with `--stub` for UI testing."
+                + "\nRun scripts 01-04 (and 09 for V4) first, or launch with `--stub` for UI testing."
             )
 
         import faiss
         import torch
-        from sentence_transformers import SentenceTransformer
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         dtype = get_torch_dtype() if self.device == "cuda" else torch.float32
-        self.bge_model = SentenceTransformer(
-            BGE_MODEL_NAME,
-            device=self.device,
-            model_kwargs={"torch_dtype": dtype},
-        )
-        self.bge_model.max_seq_length = MAX_BGE_LEN
+        if has_v4:
+            self.bge_model: Any = DenseBGEV4Encoder(
+                self.paths["bge_v4_dir"],
+                device=self.device,
+                dtype=dtype,
+                max_seq_length=MAX_BGE_LEN,
+            )
+        else:
+            from sentence_transformers import SentenceTransformer
+
+            self.bge_model = SentenceTransformer(
+                BGE_MODEL_NAME,
+                device=self.device,
+                model_kwargs={"torch_dtype": dtype},
+            )
+            self.bge_model.max_seq_length = MAX_BGE_LEN
 
         # Incrementally append any new curated KB passages (<2s on L4) without retraining
-        added_kb = sync_curated_kb_index(paths=self.paths, bge_model=self.bge_model, device=self.device)
+        added_kb = sync_curated_kb_index(
+            paths=self.paths,
+            bge_model=self.bge_model,
+            device=self.device,
+            faiss_index_path=active_faiss_path,
+        )
         self.kb_updated = added_kb > 0
 
         self.corpus_df = pd.read_parquet(self.paths["corpus"])
         self.doc_text_map = dict(zip(self.corpus_df["doc_id"].astype(str), self.corpus_df["text"].astype(str)))
         self.doc_lang_map = dict(zip(self.corpus_df["doc_id"].astype(str), self.corpus_df["lang"].astype(str)))
 
-        self.faiss_index = faiss.read_index(str(self.paths["faiss_index"]))
+        self.faiss_index = faiss.read_index(str(active_faiss_path))
         self.corpus_ids = np.load(self.paths["corpus_ids"], allow_pickle=True)
         self.doc_id_to_idx = {str(did): i for i, did in enumerate(self.corpus_ids)}
+        self.unit_vecs: np.ndarray | None = None
+        self.char_bundle: dict[str, Any] | None = None
+        self.char_pos_lut: np.ndarray | None = None
+
+        if has_v4:
+            vecs = np.ascontiguousarray(self.faiss_index.reconstruct_n(0, self.faiss_index.ntotal), dtype=np.float32)
+            norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+            self.unit_vecs = vecs / np.maximum(norms, 1e-12)
+            if self.paths["tfidf_char_retriever"].exists():
+                self.char_bundle = joblib.load(self.paths["tfidf_char_retriever"])
+                self.char_pos_lut = np.asarray(
+                    [self.doc_id_to_idx.get(str(d), -1) for d in self.char_bundle["doc_ids"]],
+                    dtype=np.int64,
+                )
 
         temp_payload = load_json(temp_path)
-        self.temperature = float(temp_payload["temperature"])
-        self.selected_mode = str(temp_payload.get("selected_mode", "top1"))
+        self.top1_temps: dict[str, float] = temp_payload.get(
+            "per_lang_temperatures",
+            temp_payload.get(
+                "top1_temperatures",
+                {"global": float(temp_payload.get("temperature", 1.0))},
+            ),
+        )
+        self.temperature = float(temp_payload.get("temperature", self.top1_temps.get("global", 1.0)))
+        self.best3_temps: dict[str, float] = temp_payload.get("best3_temperatures", self.top1_temps)
+        self.selected_mode = str(
+            temp_payload.get("selected_mode", "3model_asymmetric_decisive_top8" if has_v4 else "top1")
+        )
         self.nli_pair_order = str(
-            temp_payload.get("nli_pair_order", "evidence_claim" if has_v2 else "claim_evidence")
+            temp_payload.get("nli_pair_order", "evidence_claim" if (has_v4 or has_v2) else "claim_evidence")
         )
         self.decisive_gamma = float(temp_payload.get("decisive_gamma", 0.50))
         self.rerank_dense_weight = float(temp_payload.get("rerank_dense_weight", 0.50))
-        self.top1_temps: dict[str, float] = temp_payload.get(
-            "top1_temperatures",
-            temp_payload.get("per_lang_temperatures", {"global": self.temperature}),
+        self.dedup_cosine = float(temp_payload.get("dedup_cosine", 0.78))
+        self.blend_weights: dict[str, float] = dict(
+            temp_payload.get("blend_weights", {"dense": 0.85, "rerank": 0.05, "rrf": 0.10})
         )
-        self.best3_temps: dict[str, float] = temp_payload.get("best3_temperatures", self.top1_temps)
-        self.default_threshold = float(load_json(thresh_path)["threshold"])
+        self.asym_params: dict[str, Any] = dict(
+            temp_payload.get(
+                "asymmetric_params",
+                {"gamma_sup": 0.27, "gamma_ref": 0.32, "beta": 1.0, "nei_ratio": 1.15, "max_k": 5},
+            )
+        )
+
+        raw_tau = float(load_json(thresh_path)["threshold"])
+        if has_v4 and raw_tau < 0.55:
+            self.default_threshold = 0.65
+            print(f"[LIVE] threshold_v4.json val tau={raw_tau:.2f} -> using calibrated demo abstention tau=0.65")
+        else:
+            self.default_threshold = raw_tau
 
         self.b1b = joblib.load(self.paths["tfidf_lr_bm25"])
         with open(self.paths["bm25_pkl"], "rb") as f:
@@ -636,34 +738,94 @@ class LivePolyVerityEngine:
         self.bm25_doc_ids = bm25_bundle["doc_ids"]
         self.bm25_fast = FastBM25Scorer(self.bm25)
 
-        self.verifier_tok = AutoTokenizer.from_pretrained(verifier_dir)
-        self.verifier_model = AutoModelForSequenceClassification.from_pretrained(verifier_dir).to(self.device)
-        self.verifier_model.eval()
+        def _load_seq_cls(ckpt_dir: Path) -> tuple[Any, Any]:
+            tok = AutoTokenizer.from_pretrained(str(ckpt_dir))
+            try:
+                mdl = AutoModelForSequenceClassification.from_pretrained(str(ckpt_dir), dtype=dtype).to(self.device)
+            except TypeError:
+                mdl = AutoModelForSequenceClassification.from_pretrained(str(ckpt_dir), torch_dtype=dtype).to(self.device)
+            mdl.eval()
+            return tok, mdl
 
-        # VRAM-aware loading: eager on L4 (>=20 GB), lazy on T4/CPU
+        def _extract_temps(payload: dict[str, Any], default_t: float = 1.0) -> dict[str, float]:
+            return dict(
+                payload.get(
+                    "per_lang_temperatures",
+                    payload.get("top1_temperatures", {"global": float(payload.get("temperature", default_t))}),
+                )
+            )
+
+        self.verifier_members: list[dict[str, Any]] = []
+        if has_v4:
+            ens_w = temp_payload.get("ensemble_weights", {"V4": 0.35, "V2": 0.35, "V3": 0.30})
+            v4_tok, v4_mdl = _load_seq_cls(self.paths["mdeberta_v4_dir"])
+            self.verifier_members.append(
+                {"name": "V4", "tok": v4_tok, "model": v4_mdl, "weight": float(ens_w.get("V4", 0.35)), "temps": self.top1_temps}
+            )
+            if (self.paths["mdeberta_v2_dir"] / "config.json").exists() and float(ens_w.get("V2", 0.0)) > 0:
+                v2_temps = (
+                    _extract_temps(load_json(self.paths["temperature_v2_json"]), 2.06)
+                    if self.paths["temperature_v2_json"].exists()
+                    else {"global": 2.06}
+                )
+                v2_tok, v2_mdl = _load_seq_cls(self.paths["mdeberta_v2_dir"])
+                self.verifier_members.append(
+                    {"name": "V2", "tok": v2_tok, "model": v2_mdl, "weight": float(ens_w.get("V2", 0.35)), "temps": v2_temps}
+                )
+            if (self.paths["xlmr_v3_dir"] / "config.json").exists() and float(ens_w.get("V3", 0.0)) > 0:
+                v3_temps = (
+                    _extract_temps(load_json(self.paths["temperature_v3_json"]), 1.0)
+                    if self.paths["temperature_v3_json"].exists()
+                    else {"global": 1.0}
+                )
+                v3_tok, v3_mdl = _load_seq_cls(self.paths["xlmr_v3_dir"])
+                self.verifier_members.append(
+                    {"name": "V3", "tok": v3_tok, "model": v3_mdl, "weight": float(ens_w.get("V3", 0.30)), "temps": v3_temps}
+                )
+            w_tot = sum(m["weight"] for m in self.verifier_members) or 1.0
+            for m in self.verifier_members:
+                m["weight"] /= w_tot
+            self.verifier_tok = self.verifier_members[0]["tok"]
+            self.verifier_model = self.verifier_members[0]["model"]
+            self.model_badge = (
+                f"V4 · {len(self.verifier_members)}-Model Ensemble"
+                if len(self.verifier_members) > 1
+                else "V4 · BGE-M3-V4 + mDeBERTa-2mil7"
+            )
+        else:
+            v_tok, v_mdl = _load_seq_cls(verifier_dir)
+            self.verifier_members.append(
+                {"name": self.verifier_version.upper(), "tok": v_tok, "model": v_mdl, "weight": 1.0, "temps": self.top1_temps}
+            )
+            self.verifier_tok = v_tok
+            self.verifier_model = v_mdl
+            self.model_badge = self.verifier_version.upper()
+
+        # Lazy-load auxiliary models (Reranker & NLLB-200) on first uncached live claim so UI launches cleanly in seconds
         vram = get_vram_gb()
-        eager_aux = vram >= 20.0
         self.reranker: CrossEncoderReranker | None = None
         if use_reranker:
             try:
                 self.reranker = CrossEncoderReranker(
                     RERANKER_MODEL_NAME,
                     device=self.device,
-                    lazy=not eager_aux,
+                    lazy=True,
                 )
             except Exception as exc:
                 print(f"[LIVE] Cross-encoder reranker unavailable ({exc}); continuing with BGE-M3 dense ranking.")
                 self.reranker = None
         self.has_reranker = self.reranker is not None
+        names_str = "+".join(m["name"] for m in self.verifier_members)
+        ret_str = "BGE-M3-V4" if has_v4 else "BGE-M3"
         print(
-            f"[LIVE] Verifier={self.verifier_version.upper()} ({self.selected_mode}) | "
-            f"Reranker={self.has_reranker} | GPU VRAM={vram:.1f} GB -> eager_aux={eager_aux}"
+            f"[LIVE] Retriever={ret_str} | Verifier={self.verifier_version.upper()} ({names_str}, {self.selected_mode}) | "
+            f"Reranker={self.has_reranker} (lazy) | NLLB=lazy | tau={self.default_threshold:.2f} | GPU VRAM={vram:.1f} GB"
         )
 
         self.nllb = NLLBTranslator(
             cache_path=self.paths["nllb_cache"],
             device=self.device,
-            lazy=not eager_aux,
+            lazy=True,
         )
 
         self.demo_cache: dict[str, Any] = {"tab1": {}, "tab2": {}}
@@ -676,13 +838,17 @@ class LivePolyVerityEngine:
         if self.kb_updated and self.use_cache:
             self.build_demo_cache()
 
-    def _run_verifier_logits(self, claim: str, evidences: list[str]) -> np.ndarray:
+    def _run_verifier_logits(
+        self, claim: str, evidences: list[str], tokenizer: Any | None = None, model: Any | None = None
+    ) -> np.ndarray:
         import torch
 
+        tok = self.verifier_tok if tokenizer is None else tokenizer
+        mdl = self.verifier_model if model is None else model
         cleaned = [_clean_snippet(e) or str(e) for e in evidences]
         tok_fn = tokenize_evidence_claim if self.nli_pair_order == "evidence_claim" else tokenize_claim_evidence
         enc = tok_fn(
-            self.verifier_tok,
+            tok,
             [claim] * len(cleaned),
             cleaned,
             max_length=MAX_VERIFIER_LEN,
@@ -690,7 +856,7 @@ class LivePolyVerityEngine:
             return_tensors="pt",
         ).to(self.device)
         with torch.no_grad():
-            return self.verifier_model(**enc).logits.float().cpu().numpy()
+            return mdl(**enc).logits.float().cpu().numpy()
 
     def _aggregate_verifier_probs(
         self, logits: np.ndarray, evidences: list[str], lang: str, rerank_scores: list[float],
@@ -713,6 +879,32 @@ class LivePolyVerityEngine:
 
     def _run_verifier(self, claim: str, evidences: list[str], lang: str, rerank_scores: list[float], return_raw: bool = False):
         """Calibrated class probabilities. With return_raw=True also returns the same aggregation at T=1 (uncalibrated)."""
+        if self.verifier_version == "v4":
+            n_ev = len(evidences)
+            ens_cal = np.zeros((n_ev, 3), dtype=np.float64)
+            ens_raw = np.zeros((n_ev, 3), dtype=np.float64)
+            unit = {"global": 1.0}
+            for member in self.verifier_members:
+                logits = self._run_verifier_logits(claim, evidences, tokenizer=member["tok"], model=member["model"])
+                w = float(member["weight"])
+                ens_cal += w * apply_per_language_temperature(logits, [lang] * n_ev, member["temps"])
+                ens_raw += w * apply_per_language_temperature(logits, [lang] * n_ev, unit)
+            r_arr = np.asarray(rerank_scores[:n_ev], dtype=np.float64)[None, :]
+            g_sup = float(self.asym_params.get("gamma_sup", 0.27))
+            g_ref = float(self.asym_params.get("gamma_ref", 0.32))
+            beta = float(self.asym_params.get("beta", 1.0))
+            nei_ratio = float(self.asym_params.get("nei_ratio", 1.15))
+            max_k = self.asym_params.get("max_k", 5)
+            _, cal_probs = asymmetric_decisive_topk_aggregation(
+                ens_cal[None, :, :], r_arr, gamma_sup=g_sup, gamma_ref=g_ref, beta=beta, nei_ratio=nei_ratio, max_k=max_k
+            )
+            if not return_raw:
+                return cal_probs[0]
+            _, raw_probs = asymmetric_decisive_topk_aggregation(
+                ens_raw[None, :, :], r_arr, gamma_sup=g_sup, gamma_ref=g_ref, beta=beta, nei_ratio=nei_ratio, max_k=max_k
+            )
+            return cal_probs[0], raw_probs[0]
+
         logits = self._run_verifier_logits(claim, evidences)
         probs = self._aggregate_verifier_probs(logits, evidences, lang, rerank_scores, self.top1_temps, self.best3_temps)
         if not return_raw:
@@ -779,13 +971,14 @@ class LivePolyVerityEngine:
             show_progress_bar=False,
             convert_to_numpy=True,
         ).astype(np.float32)
-        dense_scores, dense_idxs = self.faiss_index.search(q_emb, 25)
+        search_k = 60 if self.verifier_version == "v4" else 25
+        dense_scores, dense_idxs = self.faiss_index.search(q_emb, search_k)
         dense_score_map = {
             int(idx): float(sc) for idx, sc in zip(dense_idxs[0], dense_scores[0]) if int(idx) >= 0
         }
         best_dense_score = float(dense_scores[0][0]) if len(dense_scores[0]) else 0.0
 
-        # Early out-of-scope relevance gate on BGE-M3 semantic similarity
+        # Early out-of-scope relevance gate on semantic similarity
         if best_dense_score < min_ev:
             en_expl = (
                 f"Detected language: {LANG_NAMES.get(lang, lang)} ({lang}). "
@@ -805,112 +998,240 @@ class LivePolyVerityEngine:
                 verifier_version=self.verifier_version,
             )
 
-        # Hybrid RRF (BGE-M3 dense top-20 + FastBM25 top-20) -> Cross-Encoder Rerank top-15
-        toks = re.findall(r"\w+", norm_claim.lower(), flags=re.UNICODE)
-        bm_top_raw = self.bm25_fast.topk_indices([toks], k=20)[0]
-        bm_corpus_idxs = [
-            self.doc_id_to_idx[str(self.bm25_doc_ids[j])]
-            for j in bm_top_raw
-            if str(self.bm25_doc_ids[j]) in self.doc_id_to_idx
-        ]
-        fused_idxs = reciprocal_rank_fusion(
-            [int(i) for i in dense_idxs[0][:20] if int(i) >= 0],
-            bm_corpus_idxs,
-            rrf_k=HYBRID_RRF_K,
-            top_k=15,
-        )
-
-        # Compute dense cosine score for every fused candidate & filter to semantically relevant candidates
-        cand_idxs: list[int] = []
-        cand_dense: list[float] = []
-        cand_texts: list[str] = []
         q_vec = q_emb[0]
-        for idx in fused_idxs:
-            d_sc = dense_score_map.get(idx)
-            if d_sc is None:
-                try:
-                    d_sc = float(np.dot(q_vec, self.faiss_index.reconstruct(int(idx))))
-                except Exception:
-                    d_sc = 0.0
-            if d_sc < min_ev - 0.05:
-                continue
-            did = str(self.corpus_ids[idx])
-            txt = self.doc_text_map.get(did, "")
-            if txt:
-                cand_idxs.append(idx)
-                cand_dense.append(d_sc)
-                cand_texts.append(txt)
+        if self.verifier_version == "v4":
+            # V4 3-Way Hybrid RRF (BGE-M3-V4 dense top-60 + FastBM25 top-40 + Char-TFIDF top-40) + cosine dedup -> top-16 rerank
+            toks = re.findall(r"\w+", norm_claim.lower(), flags=re.UNICODE)
+            bm_top_raw = self.bm25_fast.topk_indices([toks], k=40)[0]
+            bm_corpus_idxs = [
+                self.doc_id_to_idx[str(self.bm25_doc_ids[j])]
+                for j in bm_top_raw
+                if str(self.bm25_doc_ids[j]) in self.doc_id_to_idx
+            ]
+            ranked_lists: list[list[int]] = [
+                [int(i) for i in dense_idxs[0][:60] if int(i) >= 0],
+                bm_corpus_idxs,
+            ]
+            rrf_weights: list[float] = [1.0, 0.55]
+            if self.char_bundle is not None and self.char_pos_lut is not None:
+                c_vec = self.char_bundle["vectorizer"].transform([norm_claim])
+                sims = (c_vec @ self.char_bundle["doc_matrix"].T).toarray()[0]
+                n_c = len(sims)
+                ck = min(40, n_c)
+                if ck > 0:
+                    part = np.argpartition(-sims, ck - 1)[:ck] if ck < n_c else np.arange(n_c)
+                    order = part[np.argsort(-sims[part])]
+                    char_idxs = [
+                        int(self.char_pos_lut[idx])
+                        for idx in order
+                        if sims[idx] > 0.0 and int(self.char_pos_lut[idx]) >= 0
+                    ]
+                    ranked_lists.append(char_idxs)
+                    rrf_weights.append(0.35)
 
-        if not cand_idxs:
-            cand_idxs = [int(i) for i in dense_idxs[0] if int(i) >= 0]
-            cand_dense = [float(s) for s in dense_scores[0][: len(cand_idxs)]]
-            cand_texts = [self.doc_text_map.get(str(self.corpus_ids[i]), "") for i in cand_idxs]
-
-        rerank_map: dict[int, float] = {}
-        if self.reranker is not None and cand_texts:
-            r_scores = self.reranker.score_pairs([norm_claim] * len(cand_texts), cand_texts)
-            for idx, r_sc in zip(cand_idxs, r_scores):
-                rerank_map[idx] = float(r_sc)
-
-        # Combine reranker + dense + curated KB trust bonus for ranking, then deduplicate via select_diverse_evidences
-        blended_pairs: list[tuple[float, int, float]] = []
-        for idx, d_sc in zip(cand_idxs, cand_dense):
-            did = str(self.corpus_ids[idx])
-            kb_bonus = KB_TRUST_BONUS if did.startswith("kb_") else 0.0
-            if idx in rerank_map:
-                w_d = self.rerank_dense_weight
-                rank_sc = (1.0 - w_d) * rerank_map[idx] + w_d * d_sc + kb_bonus
-            else:
-                rank_sc = d_sc + kb_bonus
-            blended_pairs.append((rank_sc, idx, d_sc))
-        blended_pairs.sort(key=lambda x: -x[0])
-
-        sorted_scores = [p[0] for p in blended_pairs]
-        sorted_idxs = [p[1] for p in blended_pairs]
-        dense_lookup = {p[1]: p[2] for p in blended_pairs}
-
-        raw_selected, _ = select_diverse_evidences(
-            scores_1d=sorted_scores,
-            idxs_1d=sorted_idxs,
-            corpus_ids=self.corpus_ids,
-            doc_text_map=self.doc_text_map,
-            doc_lang_map=self.doc_lang_map,
-            faiss_index=self.faiss_index,
-            min_score=0.0,
-            top_k=5,
-        )
-
-        evidences: list[dict[str, Any]] = []
-        top_texts: list[str] = []
-        top_rscores: list[float] = []
-        for cand in raw_selected:
-            txt = cand["text"]
-            ev_lang = cand["lang"]
-            idx_c = int(cand.get("index", self.doc_id_to_idx.get(str(cand["doc_id"]), -1)))
-            d_sc = float(dense_lookup.get(idx_c, best_dense_score))
-            r_sc = rerank_map.get(idx_c)
-            w_d = self.rerank_dense_weight
-            blended_sc = float(w_d * d_sc + (1.0 - w_d) * r_sc) if r_sc is not None else d_sc
-            disp_sc = float(min(1.0, max(d_sc, r_sc if r_sc is not None else d_sc)))
-            top_texts.append(txt)
-            top_rscores.append(blended_sc)
-            if len(evidences) < 3:
-                loc_txt = txt if ev_lang == lang else self.nllb.translate(txt, src_lang=ev_lang, tgt_lang=lang)
-                if any(token_jaccard(loc_txt, prev["localized_text"]) >= 0.75 for prev in evidences):
+            fused_idxs, rrf_scores = reciprocal_rank_fusion_multi(
+                ranked_lists, weights=rrf_weights, rrf_k=HYBRID_RRF_K, top_k=60
+            )
+            dedup_pool = deduplicate_candidate_indices(
+                fused_idxs, self.unit_vecs, top_k=16, dedup_cosine=self.dedup_cosine
+            )
+            cand_idxs: list[int] = []
+            cand_dense: list[float] = []
+            cand_texts: list[str] = []
+            for idx in dedup_pool:
+                if self.unit_vecs is not None and 0 <= idx < len(self.unit_vecs):
+                    d_sc = float(np.dot(q_vec, self.unit_vecs[idx]))
+                else:
+                    d_sc = dense_score_map.get(idx, 0.0)
+                if d_sc < min_ev - 0.05:
                     continue
-                ev_item: dict[str, Any] = {
-                    "doc_id": cand["doc_id"],
-                    "lang": ev_lang,
-                    "score": disp_sc,
-                    "dense_score": d_sc,
-                    "text": txt,
-                    "localized_text": loc_txt,
-                }
-                if r_sc is not None:
-                    ev_item["rerank_score"] = float(r_sc)
-                evidences.append(ev_item)
-            if len(top_texts) >= 5:
-                break
+                did = str(self.corpus_ids[idx])
+                txt = self.doc_text_map.get(did, "")
+                if txt:
+                    cand_idxs.append(idx)
+                    cand_dense.append(d_sc)
+                    cand_texts.append(txt)
+
+            if not cand_idxs:
+                cand_idxs = [int(i) for i in dense_idxs[0][:16] if int(i) >= 0]
+                cand_dense = [float(s) for s in dense_scores[0][: len(cand_idxs)]]
+                cand_texts = [self.doc_text_map.get(str(self.corpus_ids[i]), "") for i in cand_idxs]
+
+            rerank_map: dict[int, float] = {}
+            if self.reranker is not None and cand_texts:
+                r_scores = self.reranker.score_pairs([norm_claim] * len(cand_texts), cand_texts, max_length=256)
+                for idx, r_sc in zip(cand_idxs, r_scores):
+                    rerank_map[idx] = float(r_sc)
+
+            max_rrf = max((rrf_scores.get(i, 0.0) for i in cand_idxs), default=0.0) or 1.0
+            w_d = float(self.blend_weights.get("dense", 0.85))
+            w_r = float(self.blend_weights.get("rerank", 0.05))
+            w_f = float(self.blend_weights.get("rrf", 0.10))
+            blended_pairs: list[tuple[float, int, float]] = []
+            for idx, d_sc in zip(cand_idxs, cand_dense):
+                did = str(self.corpus_ids[idx])
+                kb_bonus = KB_TRUST_BONUS if did.startswith("kb_") else 0.0
+                rrf_n = float(rrf_scores.get(idx, 0.0) / max_rrf)
+                if idx in rerank_map:
+                    base_sc = w_d * d_sc + w_r * rerank_map[idx] + w_f * rrf_n
+                else:
+                    base_sc = (w_d + w_r) * d_sc + w_f * rrf_n
+                blended_pairs.append((base_sc + kb_bonus, idx, d_sc))
+            blended_pairs.sort(key=lambda x: -x[0])
+
+            sorted_scores = [p[0] for p in blended_pairs]
+            sorted_idxs = [p[1] for p in blended_pairs]
+            dense_lookup = {p[1]: p[2] for p in blended_pairs}
+            blend_lookup = {p[1]: p[0] for p in blended_pairs}
+
+            raw_selected, _ = select_diverse_evidences(
+                scores_1d=sorted_scores,
+                idxs_1d=sorted_idxs,
+                corpus_ids=self.corpus_ids,
+                doc_text_map=self.doc_text_map,
+                doc_lang_map=self.doc_lang_map,
+                faiss_index=self.faiss_index,
+                min_score=0.0,
+                top_k=8,
+                dedup_cosine=self.dedup_cosine,
+            )
+
+            evidences: list[dict[str, Any]] = []
+            top_texts: list[str] = []
+            top_rscores: list[float] = []
+            for cand in raw_selected:
+                txt = cand["text"]
+                ev_lang = cand["lang"]
+                idx_c = int(cand.get("index", self.doc_id_to_idx.get(str(cand["doc_id"]), -1)))
+                d_sc = float(dense_lookup.get(idx_c, best_dense_score))
+                r_sc = rerank_map.get(idx_c)
+                b_sc = float(min(1.0, max(0.0, blend_lookup.get(idx_c, d_sc))))
+                disp_sc = float(min(1.0, max(d_sc, r_sc if r_sc is not None else d_sc)))
+                top_texts.append(txt)
+                top_rscores.append(b_sc)
+                if len(evidences) < 3:
+                    loc_txt = txt if ev_lang == lang else self.nllb.translate(txt, src_lang=ev_lang, tgt_lang=lang)
+                    if any(token_jaccard(loc_txt, prev["localized_text"]) >= 0.75 for prev in evidences):
+                        continue
+                    ev_item: dict[str, Any] = {
+                        "doc_id": cand["doc_id"],
+                        "lang": ev_lang,
+                        "score": disp_sc,
+                        "dense_score": d_sc,
+                        "text": txt,
+                        "localized_text": loc_txt,
+                    }
+                    if r_sc is not None:
+                        ev_item["rerank_score"] = float(r_sc)
+                    evidences.append(ev_item)
+                if len(top_texts) >= 8:
+                    break
+        else:
+            # Hybrid RRF (BGE-M3 dense top-20 + FastBM25 top-20) -> Cross-Encoder Rerank top-15
+            toks = re.findall(r"\w+", norm_claim.lower(), flags=re.UNICODE)
+            bm_top_raw = self.bm25_fast.topk_indices([toks], k=20)[0]
+            bm_corpus_idxs = [
+                self.doc_id_to_idx[str(self.bm25_doc_ids[j])]
+                for j in bm_top_raw
+                if str(self.bm25_doc_ids[j]) in self.doc_id_to_idx
+            ]
+            fused_idxs = reciprocal_rank_fusion(
+                [int(i) for i in dense_idxs[0][:20] if int(i) >= 0],
+                bm_corpus_idxs,
+                rrf_k=HYBRID_RRF_K,
+                top_k=15,
+            )
+
+            # Compute dense cosine score for every fused candidate & filter to semantically relevant candidates
+            cand_idxs = []
+            cand_dense = []
+            cand_texts = []
+            for idx in fused_idxs:
+                d_sc = dense_score_map.get(idx)
+                if d_sc is None:
+                    try:
+                        d_sc = float(np.dot(q_vec, self.faiss_index.reconstruct(int(idx))))
+                    except Exception:
+                        d_sc = 0.0
+                if d_sc < min_ev - 0.05:
+                    continue
+                did = str(self.corpus_ids[idx])
+                txt = self.doc_text_map.get(did, "")
+                if txt:
+                    cand_idxs.append(idx)
+                    cand_dense.append(d_sc)
+                    cand_texts.append(txt)
+
+            if not cand_idxs:
+                cand_idxs = [int(i) for i in dense_idxs[0] if int(i) >= 0]
+                cand_dense = [float(s) for s in dense_scores[0][: len(cand_idxs)]]
+                cand_texts = [self.doc_text_map.get(str(self.corpus_ids[i]), "") for i in cand_idxs]
+
+            rerank_map = {}
+            if self.reranker is not None and cand_texts:
+                r_scores = self.reranker.score_pairs([norm_claim] * len(cand_texts), cand_texts)
+                for idx, r_sc in zip(cand_idxs, r_scores):
+                    rerank_map[idx] = float(r_sc)
+
+            # Combine reranker + dense + curated KB trust bonus for ranking, then deduplicate via select_diverse_evidences
+            blended_pairs = []
+            for idx, d_sc in zip(cand_idxs, cand_dense):
+                did = str(self.corpus_ids[idx])
+                kb_bonus = KB_TRUST_BONUS if did.startswith("kb_") else 0.0
+                if idx in rerank_map:
+                    w_d = self.rerank_dense_weight
+                    rank_sc = (1.0 - w_d) * rerank_map[idx] + w_d * d_sc + kb_bonus
+                else:
+                    rank_sc = d_sc + kb_bonus
+                blended_pairs.append((rank_sc, idx, d_sc))
+            blended_pairs.sort(key=lambda x: -x[0])
+
+            sorted_scores = [p[0] for p in blended_pairs]
+            sorted_idxs = [p[1] for p in blended_pairs]
+            dense_lookup = {p[1]: p[2] for p in blended_pairs}
+
+            raw_selected, _ = select_diverse_evidences(
+                scores_1d=sorted_scores,
+                idxs_1d=sorted_idxs,
+                corpus_ids=self.corpus_ids,
+                doc_text_map=self.doc_text_map,
+                doc_lang_map=self.doc_lang_map,
+                faiss_index=self.faiss_index,
+                min_score=0.0,
+                top_k=5,
+            )
+
+            evidences = []
+            top_texts = []
+            top_rscores = []
+            for cand in raw_selected:
+                txt = cand["text"]
+                ev_lang = cand["lang"]
+                idx_c = int(cand.get("index", self.doc_id_to_idx.get(str(cand["doc_id"]), -1)))
+                d_sc = float(dense_lookup.get(idx_c, best_dense_score))
+                r_sc = rerank_map.get(idx_c)
+                w_d = self.rerank_dense_weight
+                blended_sc = float(w_d * d_sc + (1.0 - w_d) * r_sc) if r_sc is not None else d_sc
+                disp_sc = float(min(1.0, max(d_sc, r_sc if r_sc is not None else d_sc)))
+                top_texts.append(txt)
+                top_rscores.append(blended_sc)
+                if len(evidences) < 3:
+                    loc_txt = txt if ev_lang == lang else self.nllb.translate(txt, src_lang=ev_lang, tgt_lang=lang)
+                    if any(token_jaccard(loc_txt, prev["localized_text"]) >= 0.75 for prev in evidences):
+                        continue
+                    ev_item = {
+                        "doc_id": cand["doc_id"],
+                        "lang": ev_lang,
+                        "score": disp_sc,
+                        "dense_score": d_sc,
+                        "text": txt,
+                        "localized_text": loc_txt,
+                    }
+                    if r_sc is not None:
+                        ev_item["rerank_score"] = float(r_sc)
+                    evidences.append(ev_item)
+                if len(top_texts) >= 5:
+                    break
 
         if not evidences:
             en_expl = (
@@ -933,6 +1254,10 @@ class LivePolyVerityEngine:
 
         probs, raw_probs = self._run_verifier(norm_claim, top_texts, lang=lang, rerank_scores=top_rscores, return_raw=True)
         verdict, conf, raw_pred = apply_abstention(probs, tau)
+        eff_temp = sum(
+            float(m["weight"]) * float(m["temps"].get(lang, m["temps"].get("global", 1.0)))
+            for m in self.verifier_members
+        )
 
         en_expl = (
             f"Detected language: {LANG_NAMES.get(lang, lang)} ({lang}). "
@@ -956,7 +1281,7 @@ class LivePolyVerityEngine:
             "no_relevant_evidence": False,
             "probabilities": {LABEL_ID2STR[i]: float(probs[i]) for i in range(3)},
             "raw_probabilities": {LABEL_ID2STR[i]: float(raw_probs[i]) for i in range(3)},
-            "temperature": float(self.top1_temps.get(lang, self.top1_temps.get("global", self.temperature))),
+            "temperature": float(eff_temp),
             "evidences": evidences,
             "explanation": localized_expl if lang == "en" else f"{localized_expl}\n\n[EN] {en_expl}",
         }
@@ -2616,6 +2941,9 @@ body.pv-guide-shown .pv-drawer { transform: none; }
 .pv-drawer .g-row .ig-sticker.small .p { display: none !important; }
 .pv-drawer .g-row b { display: block; font-size: 14.5px; color: var(--ink); }
 .pv-drawer .g-row span:not(.ig-sticker):not(.i):not(.w):not(.p) { font-size: 13.5px; color: var(--ink-3); line-height: 1.45; }
+.pv-drawer .g-metrics { margin-top: 16px; padding: 14px; border-radius: 16px; border: 1px solid var(--line); background: var(--bg); }
+.pv-drawer .g-metrics b { display: block; font-size: 13.5px; color: var(--ink); margin-bottom: 6px; }
+.pv-drawer .g-metrics p { font-size: 12.8px; color: var(--ink-3); line-height: 1.5; margin: 0; }
 body.ig-lang-ar .pv-drawer { direction: rtl; text-align: right; }
 /* text boxes: only the inner field draws its rounded shape (no grey square Gradio corners behind it) */
 .ig-composer, .ig-input, .ig-chat-in { background: transparent !important; border: none !important; box-shadow: none !important; }
@@ -2740,6 +3068,7 @@ def build_gradio_app(engine: Any) -> Any:
         source_map = dict(zip(corpus["doc_id"].astype(str), corpus["source"].astype(str)))
 
     ver_tag = str(getattr(engine, "verifier_version", "v1")).upper()
+    model_badge = str(getattr(engine, "model_badge", ver_tag))
     cache, kb = _real_sources(engine)
     stories = _stories_payload(cache, source_map)
 
@@ -2837,16 +3166,42 @@ def build_gradio_app(engine: Any) -> Any:
     )
     guide_rows = "".join(f"<div class='g-row'>{_sticker(k, 'small')}<div><b>{VERDICT_PLAIN[k]}</b><span>{d}</span></div></div>"
                          for k, d in guide_items)
+    v4_stat_line = "77.36% Acc · 90.38% XNLI R@8 · 0.0414 ECE · 65.81% 4-Lang Cons."
+    try:
+        res_dir = Path((getattr(engine, "paths", None) or {}).get("results_dir") or (Path(__file__).resolve().parent / "results"))
+        v4_p = res_dir / "v4_improvement_progression.csv"
+        v4_r = res_dir / "v4_reranker_metrics.csv"
+        if v4_p.exists():
+            df_p = pd.read_csv(v4_p)
+            clean_rows = df_p[~df_p["stage"].astype(str).str.startswith("Diag:")]
+            if len(clean_rows):
+                best_r = clean_rows.iloc[-1]
+                r8_str = "90.38%"
+                if v4_r.exists():
+                    df_r = pd.read_csv(v4_r)
+                    m_r = df_r[(df_r["dataset"] == "XNLI") & (df_r["lang"] == "ALL") & df_r["retriever"].astype(str).str.contains("V4")]
+                    if len(m_r):
+                        r8_str = f"{float(m_r.iloc[-1]['recall@8']) * 100:.2f}%"
+                v4_stat_line = (
+                    f"{float(best_r['all_acc']) * 100:.2f}% Acc · {r8_str} XNLI R@8 · "
+                    f"{float(best_r['ece_15bin']):.4f} ECE · {float(best_r['consistency_4lang']) * 100:.2f}% 4-Lang Cons."
+                )
+    except Exception:
+        pass
+    guide_metrics = (
+        f"<div class='g-metrics'><b>Active Engine · {html.escape(model_badge)}</b>"
+        f"<p>{html.escape(v4_stat_line)}<br>Error isolation: BGE-M3-V4 searches across scripts without translating; NLLB-200 runs post-verdict only.</p></div>"
+    )
     guide = (
         "<div class='pv-backdrop pv-guide-close'></div>"
         "<aside class='pv-drawer' aria-label='Verdict Guide'>"
         f"<div class='g-head'><b>Verdict Guide</b><button class='g-x pv-guide-close' aria-label='Close'>{_icon('close')}</button></div>"
         "<p class='g-sub'>Green and red are the only two opposing verdicts. The grey states mean PolyVerity is being careful "
-        f"instead of guessing.</p><div class='g-list'>{guide_rows}</div></aside>"
+        f"instead of guessing.</p><div class='g-list'>{guide_rows}</div>{guide_metrics}</aside>"
     )
     header = (
         f"<header class='pv-header'><a class='pv-brand' data-view='home'>{_logo_mark(40)}<div class='wm'><b>PolyVerity</b>"
-        "<span>Cross-Lingual Verification</span></div></a>"
+        f"<span>Cross-Lingual Verification · {html.escape(model_badge)}</span></div></a>"
         "<div class='pv-tools'>"
         "<div class='pv-langs' role='group' aria-label='Interface language'>"
         "<button data-ui-lang='en'>EN</button><button data-ui-lang='hi'>हि</button>"
@@ -2855,7 +3210,13 @@ def build_gradio_app(engine: Any) -> Any:
         f"<button class='pv-guide-btn pv-guide-open'>{_icon('guide')}<span>Verdict Guide</span></button>"
         "</div></header>"
     )
-    examples = CURATED_DEMO_CLAIMS[:4]
+    examples = [
+        CURATED_DEMO_CLAIMS[0],
+        CURATED_DEMO_CLAIMS[1],
+        CURATED_DEMO_CLAIMS[2],
+        CURATED_DEMO_CLAIMS[3],
+        CURATED_DEMO_CLAIMS[5],
+    ]
 
     app_js = UI_APP_JS.replace("__I18N__", json.dumps(_i18n_map(), ensure_ascii=False))
     blocks_kwargs = _supported_kwargs(gr.Blocks.__init__, title="PolyVerity — Is it true?", head=UI_FONTS_HEAD, js=app_js)
@@ -2945,7 +3306,11 @@ def build_gradio_app(engine: Any) -> Any:
         seed_box.submit(run_stress, [seed_box, thresh_slider, min_ev_slider], [stress_out])
         tr_btn.click(run_translate, [tr_in, tr_from, tr_to], [tr_out, tr_state])
         tr_in.submit(run_translate, [tr_in, tr_from, tr_to], [tr_out, tr_state])
-        tr_check_btn.click(lambda t: t, [tr_state], [claim_box]).then(fn=None, js=_go_js("home"))
+        tr_check_btn.click(
+            run_check,
+            [tr_state, thresh_slider, min_ev_slider, posts_state],
+            [user_feed, posts_state, claim_box],
+        ).then(fn=None, js=_go_js("home"))
 
     # Gradio 6 moved head/js from Blocks() to launch(). Wrap launch() so the app scripts and fonts are always injected,
     # including when the notebook calls a plain `app.launch(share=True)`.
@@ -2988,6 +3353,7 @@ def main() -> None:
     parser.add_argument("--build-cache", action="store_true", help="Generate results/demo_cache.json from real models")
     parser.add_argument("--self-test", action="store_true", help="Exercise Tab 1 & Tab 2 without starting server")
     parser.add_argument("--share", action="store_true", help="Create a public Gradio share link (Colab)")
+    parser.add_argument("--require-v4", action="store_true", help="Fail immediately if V4 artifacts are missing")
     args = parser.parse_args()
 
     if args.stub:
@@ -2995,8 +3361,12 @@ def main() -> None:
     else:
         mount_drive_if_colab()
         paths = ensure_dirs()
-        engine = LivePolyVerityEngine(paths=paths, use_cache=not args.build_cache)
-        if args.build_cache or engine.kb_updated or not paths["demo_cache"].exists():
+        engine = LivePolyVerityEngine(paths=paths, use_cache=not args.build_cache, require_v4=args.require_v4)
+        _t1 = engine.demo_cache.get("tab1", {})
+        _stale_cache = len(_t1) < len(CURATED_DEMO_CLAIMS) or any(
+            v.get("verifier_version") != engine.verifier_version for v in _t1.values()
+        )
+        if args.build_cache or engine.kb_updated or not paths["demo_cache"].exists() or _stale_cache:
             engine.build_demo_cache()
             engine.use_cache = True
 

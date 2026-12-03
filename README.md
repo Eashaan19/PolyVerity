@@ -117,7 +117,7 @@ PolyVerity/
 ├── 02_retrieval_and_baselines.py     # GPU BGE-M3 + FAISS IndexFlatIP, BM25, char TF-IDF, 4x4 heatmap, B1a & B1b
 ├── 03_train_verifier.py              # GPU balanced mDeBERTa-v3 V1 (L4 bf16 / T4 NaN guard), LBFGS T-scaling, threshold
 ├── 04_evaluate_and_stress_test.py    # GPU 5-system evaluation, CMs, 15-bin ECE, 4-lang consistency, failures.csv
-├── 05_gradio_demo.py                 # Two-tab Gradio app (auto V2+Reranker/V1, curated KB sync, 1-click pills, --stub mode)
+├── 05_gradio_demo.py                 # Gradio web app (auto V4 BGE-M3-V4 + 3-model ensemble, KB sync, --stub mode)
 ├── 06_evidence_ablation.py           # V1 evidence-mode ablation (joined3 vs top1 vs best3) & per-class metrics
 ├── 07_upgrade_pipeline_v2.py         # Non-destructive V2 upgrade (Hybrid RRF + bge-reranker-v2-m3 + MNLI-XNLI V2 + per-lang T)
 ├── 08_upgrade_pipeline_v3.py         # Non-destructive V3 upgrade (3-way RRF + dedup + 24L XLM-R-Large + asymmetric decisive)
@@ -167,9 +167,9 @@ PolyVerity/
 5. **Build Real Demo Cache & Launch Gradio (`05_gradio_demo.py`):**
    ```bash
    python 05_gradio_demo.py --build-cache
-   python 05_gradio_demo.py --share
+   python 05_gradio_demo.py --share --require-v4
    ```
-   - Automatically detects `models/mdeberta_v2_best/` + `BAAI/bge-reranker-v2-m3` if Step 07 has been run (or falls back cleanly to V1). On L4 (>=20 GB VRAM), `BGE-M3`, reranker, verifier, and `NLLB-200` load eagerly; on T4, `NLLB-200` and the reranker load lazily on demand.
+   - Automatically detects and serves **V4** (`BGE-M3-V4` + `index/bge_m3_v4.faiss` + 3-way hybrid RRF + `mDeBERTa-2mil7 / mDeBERTa-V2 / XLM-R-Large` cross-architecture ensemble) when Step 09 artifacts exist (with `--require-v4` enforcing V4 strictly, or fallback to V2/V1 otherwise). `BAAI/bge-reranker-v2-m3` and `NLLB-200` load lazily on first uncached claim for fast UI startup.
 
 ---
 

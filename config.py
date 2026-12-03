@@ -1211,6 +1211,65 @@ class CrossEncoderReranker:
         return (1.0 / (1.0 + np.exp(-np.clip(raw, -30.0, 30.0)))).astype(np.float32)
 
 
+class DenseBGEV4Encoder:
+    """Contrastively adapted BGE-M3-V4 dense encoder using exact CLS + L2 pooling."""
+
+    def __init__(
+        self,
+        model_dir: str | Path,
+        device: str | None = None,
+        dtype: Any | None = None,
+        max_seq_length: int = MAX_BGE_LEN,
+    ) -> None:
+        import torch
+        from transformers import AutoModel, AutoTokenizer
+
+        self.model_dir = str(model_dir)
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.dtype = dtype if dtype is not None else (get_torch_dtype() if self.device == "cuda" else torch.float32)
+        self.max_seq_length = int(max_seq_length)
+        self.tokenizer = AutoTokenizer.from_pretrained(self.model_dir)
+        try:
+            self.model = AutoModel.from_pretrained(self.model_dir, dtype=self.dtype).to(self.device)
+        except TypeError:
+            self.model = AutoModel.from_pretrained(self.model_dir, torch_dtype=self.dtype).to(self.device)
+        self.model.eval()
+
+    def encode(
+        self,
+        texts: Sequence[str] | str,
+        batch_size: int = 32,
+        normalize_embeddings: bool = True,
+        show_progress_bar: bool = False,
+        convert_to_numpy: bool = True,
+    ) -> np.ndarray:
+        """Encode text(s) with CLS pooling matching 09_upgrade_pipeline_v4._encode_cls_l2."""
+        import torch
+        import torch.nn.functional as F
+
+        _ = (show_progress_bar, convert_to_numpy)
+        text_list = [normalize_text(texts)] if isinstance(texts, str) else [normalize_text(t) for t in texts]
+        if not text_list:
+            return np.zeros((0, 1024), dtype=np.float32)
+
+        all_vecs: list[np.ndarray] = []
+        for start in range(0, len(text_list), batch_size):
+            batch = text_list[start : start + batch_size]
+            enc = self.tokenizer(
+                batch,
+                padding=True,
+                truncation=True,
+                max_length=self.max_seq_length,
+                return_tensors="pt",
+            ).to(self.device)
+            with torch.no_grad():
+                cls_vec = self.model(**enc).last_hidden_state[:, 0].float()
+                if normalize_embeddings:
+                    cls_vec = F.normalize(cls_vec, p=2, dim=-1)
+            all_vecs.append(cls_vec.cpu().numpy().astype(np.float32))
+        return np.vstack(all_vecs) if all_vecs else np.zeros((0, 1024), dtype=np.float32)
+
+
 # ---------------------------------------------------------------------------
 # Curated Multilingual Factual KB, Deduplication & Relevance Gate Helpers
 # ---------------------------------------------------------------------------
@@ -1336,24 +1395,25 @@ def sync_curated_kb_index(
     paths: dict[str, Path] | None = None,
     bge_model: Any | None = None,
     device: str | None = None,
+    faiss_index_path: str | Path | None = None,
 ) -> int:
     """Idempotently append missing curated KB passages to corpus.parquet, FAISS, and bm25.pkl."""
     resolved = paths or get_paths()
     kb_entries = load_curated_kb(resolved.get("curated_kb"))
     if not kb_entries:
         return 0
+    target_faiss_path = Path(faiss_index_path) if faiss_index_path is not None else resolved["faiss_index"]
     if (
         not resolved["corpus"].exists()
-        or not resolved["faiss_index"].exists()
+        or not target_faiss_path.exists()
         or not resolved["corpus_ids"].exists()
     ):
         return 0
 
     import faiss
-    from sentence_transformers import SentenceTransformer
 
     corpus_df = pd.read_parquet(resolved["corpus"])
-    faiss_index = faiss.read_index(str(resolved["faiss_index"]))
+    faiss_index = faiss.read_index(str(target_faiss_path))
     corpus_ids = np.load(resolved["corpus_ids"], allow_pickle=True).astype(str).tolist()
 
     existing_keys = set(zip(corpus_df["lang"].astype(str), corpus_df["text"].map(normalize_text)))
@@ -1362,6 +1422,55 @@ def sync_curated_kb_index(
     ]
     if not missing and faiss_index.ntotal == len(corpus_df):
         return 0
+
+    def _encode_with_model(texts_to_encode: list[str]) -> np.ndarray:
+        owns_model = bge_model is None
+        enc_model = bge_model
+        if owns_model:
+            import torch
+
+            target_dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
+            dtype = get_torch_dtype() if target_dev == "cuda" else torch.float32
+            use_v4_enc = (
+                "faiss_index_v4" in resolved
+                and target_faiss_path == resolved["faiss_index_v4"]
+                and (resolved["bge_v4_dir"] / "config.json").exists()
+            )
+            if use_v4_enc:
+                enc_model = DenseBGEV4Encoder(resolved["bge_v4_dir"], device=target_dev, dtype=dtype)
+            else:
+                from sentence_transformers import SentenceTransformer
+
+                enc_model = SentenceTransformer(
+                    BGE_MODEL_NAME,
+                    device=target_dev,
+                    model_kwargs={"torch_dtype": dtype},
+                )
+                enc_model.max_seq_length = MAX_BGE_LEN
+        try:
+            return enc_model.encode(
+                texts_to_encode,
+                batch_size=32,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            ).astype(np.float32)
+        finally:
+            if owns_model:
+                free_gpu(enc_model)
+
+    if not missing and faiss_index.ntotal < len(corpus_df):
+        tail_texts = [normalize_text(t) for t in corpus_df["text"].iloc[faiss_index.ntotal :].astype(str).tolist()]
+        if not tail_texts:
+            return 0
+        tail_vecs = _encode_with_model(tail_texts)
+        faiss_index.add(tail_vecs)
+        faiss.write_index(faiss_index, str(target_faiss_path))
+        print(
+            f"[KB] Synced {len(tail_texts)} tail passages into {target_faiss_path.name} "
+            f"(total={faiss_index.ntotal:,})."
+        )
+        return len(tail_texts)
 
     existing_ids = set(corpus_df["doc_id"].astype(str))
     new_rows: list[dict[str, str]] = []
@@ -1383,38 +1492,15 @@ def sync_curated_kb_index(
     if not new_rows:
         return 0
 
-    owns_model = bge_model is None
-    if owns_model:
-        import torch
-
-        target_dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        dtype = get_torch_dtype() if target_dev == "cuda" else torch.float32
-        bge_model = SentenceTransformer(
-            BGE_MODEL_NAME,
-            device=target_dev,
-            model_kwargs={"torch_dtype": dtype},
-        )
-        bge_model.max_seq_length = MAX_BGE_LEN
-
-    try:
-        new_texts = [r["text"] for r in new_rows]
-        new_vecs = bge_model.encode(
-            new_texts,
-            batch_size=32,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-            convert_to_numpy=True,
-        ).astype(np.float32)
-    finally:
-        if owns_model:
-            free_gpu(bge_model)
+    new_texts = [r["text"] for r in new_rows]
+    new_vecs = _encode_with_model(new_texts)
 
     new_df = pd.DataFrame(new_rows, columns=["doc_id", "lang", "text", "source"])
     updated_corpus = pd.concat([corpus_df, new_df], ignore_index=True)
     updated_ids = np.asarray(corpus_ids + [r["doc_id"] for r in new_rows], dtype=object)
 
     faiss_index.add(new_vecs)
-    faiss.write_index(faiss_index, str(resolved["faiss_index"]))
+    faiss.write_index(faiss_index, str(target_faiss_path))
     np.save(resolved["corpus_ids"], updated_ids)
     updated_corpus.to_parquet(resolved["corpus"], index=False)
 
@@ -1433,7 +1519,7 @@ def sync_curated_kb_index(
             pickle.dump(bm25_bundle, f)
 
     print(
-        f"[KB] Added {len(new_rows)} curated factual passages to corpus & FAISS index "
+        f"[KB] Added {len(new_rows)} curated factual passages to corpus & {target_faiss_path.name} "
         f"(total={faiss_index.ntotal:,})."
     )
     return len(new_rows)
