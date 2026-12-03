@@ -97,6 +97,7 @@ VERIFIER_V2_MODEL_CHOICES: dict[str, str] = {
     "2mil7": VERIFIER_V2_ALT_MODEL_NAME,
 }
 VERIFIER_V3_MODEL_NAME = "FacebookAI/xlm-roberta-large"
+VERIFIER_V4_MODEL_NAME = VERIFIER_V2_ALT_MODEL_NAME
 FALLBACK_VERIFIER_MODEL_NAME = "xlm-roberta-base"
 NLLB_MODEL_NAME = "facebook/nllb-200-distilled-600M"
 
@@ -169,9 +170,12 @@ def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
     checkpoints_dir = models_dir / "checkpoints"
     checkpoints_v2_dir = models_dir / "checkpoints_v2"
     checkpoints_v3_dir = models_dir / "checkpoints_v3"
+    checkpoints_v4_dir = models_dir / "checkpoints_v4"
     mdeberta_best_dir = models_dir / "mdeberta_best"
     mdeberta_v2_dir = models_dir / "mdeberta_v2_best"
     xlmr_v3_dir = models_dir / "xlmr_large_v3_best"
+    bge_v4_dir = models_dir / "bge_m3_v4_best"
+    mdeberta_v4_dir = models_dir / "mdeberta_2mil7_v4_best"
     translations_dir = root / "translations"
     results_dir = root / "results"
 
@@ -186,9 +190,12 @@ def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
         "checkpoints_dir": checkpoints_dir,
         "checkpoints_v2_dir": checkpoints_v2_dir,
         "checkpoints_v3_dir": checkpoints_v3_dir,
+        "checkpoints_v4_dir": checkpoints_v4_dir,
         "mdeberta_best_dir": mdeberta_best_dir,
         "mdeberta_v2_dir": mdeberta_v2_dir,
         "xlmr_v3_dir": xlmr_v3_dir,
+        "bge_v4_dir": bge_v4_dir,
+        "mdeberta_v4_dir": mdeberta_v4_dir,
         "translations_dir": translations_dir,
         "results_dir": results_dir,
         # Canonical Files
@@ -203,6 +210,7 @@ def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
         "xfact_gold_doc_map": data_dir / "xfact_gold_doc_map.parquet",
         "split_metadata": data_dir / "split_metadata.json",
         "faiss_index": index_dir / "bge_m3.faiss",
+        "faiss_index_v4": index_dir / "bge_m3_v4.faiss",
         "corpus_ids": index_dir / "corpus_ids.npy",
         "bm25_pkl": baselines_dir / "bm25.pkl",
         "tfidf_char_retriever": baselines_dir / "tfidf_char_retriever.joblib",
@@ -216,12 +224,16 @@ def get_paths(base_dir: str | Path | None = None) -> dict[str, Path]:
         "reranked_cal_clean": retrieved_dir / "cal_clean_reranked_top5.parquet",
         "reranked_v3_val": retrieved_dir / "val_reranked_v3_top10.parquet",
         "reranked_v3_test": retrieved_dir / "test_reranked_v3_top10.parquet",
+        "reranked_v4_val": retrieved_dir / "val_reranked_v4_top10.parquet",
+        "reranked_v4_test": retrieved_dir / "test_reranked_v4_top10.parquet",
         "temperature_json": models_dir / "temperature.json",
         "threshold_json": models_dir / "threshold.json",
         "temperature_v2_json": models_dir / "temperature_v2.json",
         "threshold_v2_json": models_dir / "threshold_v2.json",
         "temperature_v3_json": models_dir / "temperature_v3.json",
         "threshold_v3_json": models_dir / "threshold_v3.json",
+        "temperature_v4_json": models_dir / "temperature_v4.json",
+        "threshold_v4_json": models_dir / "threshold_v4.json",
         "nllb_cache": translations_dir / "nllb_cache.parquet",
         "demo_cache": results_dir / "demo_cache.json",
         "curated_kb": Path(__file__).resolve().parent / "kb" / "curated_factual_passages.json",
@@ -242,9 +254,12 @@ def ensure_dirs(base_dir: str | Path | None = None) -> dict[str, Path]:
         "checkpoints_dir",
         "checkpoints_v2_dir",
         "checkpoints_v3_dir",
+        "checkpoints_v4_dir",
         "mdeberta_best_dir",
         "mdeberta_v2_dir",
         "xlmr_v3_dir",
+        "bge_v4_dir",
+        "mdeberta_v4_dir",
         "translations_dir",
         "results_dir",
     ]
@@ -796,6 +811,57 @@ def deduplicate_candidate_indices(
         if len(selected) >= top_k:
             break
     return selected
+
+
+def build_conflict_free_batches(
+    group_keys: Sequence[str],
+    batch_size: int,
+    seed: int = SEED,
+) -> list[list[int]]:
+    """Pack sample indices into batches with zero duplicate group_keys inside any batch.
+
+    Essential for contrastive InfoNCE fine-tuning on XNLI where 4 parallel languages and
+    multiple hypotheses share the same underlying premise (preventing false in-batch negatives).
+    """
+    n = len(group_keys)
+    if n == 0 or batch_size <= 0:
+        return []
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(n).tolist()
+
+    buckets: dict[str, list[int]] = {}
+    for idx in order:
+        buckets.setdefault(str(group_keys[idx]), []).append(idx)
+
+    key_list = sorted(buckets.keys(), key=lambda k: (-len(buckets[k]), k))
+    n_batches = max(1, (n + batch_size - 1) // batch_size)
+    max_mult = len(buckets[key_list[0]]) if key_list else 1
+    n_batches = max(n_batches, max_mult)
+
+    batches: list[list[int]] = [[] for _ in range(n_batches)]
+    batch_keys: list[set[str]] = [set() for _ in range(n_batches)]
+    cursor = 0
+
+    for k in key_list:
+        items = buckets[k]
+        for idx in items:
+            placed = False
+            for offset in range(n_batches):
+                b = (cursor + offset) % n_batches
+                if len(batches[b]) < batch_size and k not in batch_keys[b]:
+                    batches[b].append(idx)
+                    batch_keys[b].add(k)
+                    cursor = (b + 1) % n_batches
+                    placed = True
+                    break
+            if not placed:
+                batches.append([idx])
+                batch_keys.append({k})
+                n_batches += 1
+
+    valid_batches = [b for b in batches if len(b) >= 2]
+    b_perm = rng.permutation(len(valid_batches)).tolist()
+    return [valid_batches[i] for i in b_perm]
 
 
 def fit_per_language_temperatures(
