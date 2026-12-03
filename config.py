@@ -16,6 +16,12 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 
+# Avoid Colab Secrets vault timeout hangs when HF_TOKEN is unset, and prevent transformers from
+# downloading a duplicate ~2.3-2.5 GB safetensors auto-conversion file alongside pytorch_model.bin.
+if not os.environ.get("HF_TOKEN"):
+    os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "1")
+
 # ---------------------------------------------------------------------------
 # Core Project Constants
 # ---------------------------------------------------------------------------
@@ -1602,7 +1608,10 @@ class NLLBTranslator:
         dtype = get_torch_dtype() if self.device == "cuda" else torch.float32
         print(f"[NLLB] Loading {self.model_name} on {self.device} ({dtype})...")
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(self.model_name, torch_dtype=dtype).to(self.device)
+        try:
+            self.model = AutoModelForSeq2SeqLM.from_pretrained(self.model_name, dtype=dtype).to(self.device)
+        except TypeError:
+            self.model = AutoModelForSeq2SeqLM.from_pretrained(self.model_name, torch_dtype=dtype).to(self.device)
         self.model.eval()
 
     def unload(self) -> None:
