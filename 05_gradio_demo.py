@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import importlib
+import json
 import pickle
 import re
 import time
@@ -689,22 +691,33 @@ class LivePolyVerityEngine:
         with torch.no_grad():
             return self.verifier_model(**enc).logits.float().cpu().numpy()
 
-    def _run_verifier(self, claim: str, evidences: list[str], lang: str, rerank_scores: list[float]) -> np.ndarray:
-        logits = self._run_verifier_logits(claim, evidences)
+    def _aggregate_verifier_probs(
+        self, logits: np.ndarray, evidences: list[str], lang: str, rerank_scores: list[float],
+        top1_temps: dict[str, float], best3_temps: dict[str, float],
+    ) -> np.ndarray:
         if self.selected_mode == "decisive_top5" and len(evidences) >= 1:
-            per_probs = apply_per_language_temperature(logits, [lang] * len(evidences), self.top1_temps)
+            per_probs = apply_per_language_temperature(logits, [lang] * len(evidences), top1_temps)
             r_arr = np.asarray(rerank_scores[: len(evidences)], dtype=np.float64)[None, :]
             _, probs = decisive_top5_aggregation(per_probs[None, :, :], r_arr, gamma=self.decisive_gamma)
             return probs[0]
         if self.selected_mode == "weighted_top3" and len(evidences) > 1:
-            per_probs = apply_per_language_temperature(logits[:3], [lang] * min(3, len(evidences)), self.top1_temps)
+            per_probs = apply_per_language_temperature(logits[:3], [lang] * min(3, len(evidences)), top1_temps)
             r_arr = np.asarray(rerank_scores[: min(3, len(evidences))], dtype=np.float64)[None, :]
             return weighted_passage_pooling(per_probs[None, :, :], r_arr, alpha=4.0)[0]
         if self.selected_mode == "best3_recal" and len(evidences) > 1:
-            per_probs = apply_per_language_temperature(logits[:3], [lang] * min(3, len(evidences)), self.top1_temps)
+            per_probs = apply_per_language_temperature(logits[:3], [lang] * min(3, len(evidences)), top1_temps)
             best_idx = int(np.argmax(per_probs.max(axis=1)))
-            return apply_per_language_temperature(logits[best_idx : best_idx + 1], [lang], self.best3_temps)[0]
-        return apply_per_language_temperature(logits[0:1], [lang], self.top1_temps)[0]
+            return apply_per_language_temperature(logits[best_idx : best_idx + 1], [lang], best3_temps)[0]
+        return apply_per_language_temperature(logits[0:1], [lang], top1_temps)[0]
+
+    def _run_verifier(self, claim: str, evidences: list[str], lang: str, rerank_scores: list[float], return_raw: bool = False):
+        """Calibrated class probabilities. With return_raw=True also returns the same aggregation at T=1 (uncalibrated)."""
+        logits = self._run_verifier_logits(claim, evidences)
+        probs = self._aggregate_verifier_probs(logits, evidences, lang, rerank_scores, self.top1_temps, self.best3_temps)
+        if not return_raw:
+            return probs
+        unit = {"global": 1.0}
+        return probs, self._aggregate_verifier_probs(logits, evidences, lang, rerank_scores, unit, unit)
 
     def fact_check(
         self,
@@ -917,7 +930,7 @@ class LivePolyVerityEngine:
                 verifier_version=self.verifier_version,
             )
 
-        probs = self._run_verifier(norm_claim, top_texts, lang=lang, rerank_scores=top_rscores)
+        probs, raw_probs = self._run_verifier(norm_claim, top_texts, lang=lang, rerank_scores=top_rscores, return_raw=True)
         verdict, conf, raw_pred = apply_abstention(probs, tau)
 
         en_expl = (
@@ -941,6 +954,8 @@ class LivePolyVerityEngine:
             "best_evidence_score": float(best_dense_score),
             "no_relevant_evidence": False,
             "probabilities": {LABEL_ID2STR[i]: float(probs[i]) for i in range(3)},
+            "raw_probabilities": {LABEL_ID2STR[i]: float(raw_probs[i]) for i in range(3)},
+            "temperature": float(self.top1_temps.get(lang, self.top1_temps.get("global", self.temperature))),
             "evidences": evidences,
             "explanation": localized_expl if lang == "en" else f"{localized_expl}\n\n[EN] {en_expl}",
         }
@@ -1033,1099 +1048,43 @@ class LivePolyVerityEngine:
 
 
 # ---------------------------------------------------------------------------
-# UI / UX: "The PolyVerity Times" — an open broadsheet you read, swipe and turn
+# UI / UX: PolyVerity as a social app — Stories, a Fact Feed, Messages (chat) and the 4-language test
 # ---------------------------------------------------------------------------
-# Design notes:
-#  * Every page is a cream newspaper sheet lying on a dark desk; all text is black ink on paper (very high
-#    contrast), serif body type at 19-22px, so it reads comfortably for every age group.
-#  * Navigation is client-side: choosing a section plays a 3D page-turn, then the next page settles in.
-#  * Verdicts land as rubber stamps (colour + symbol + plain words), so they are clear even without colour.
+# Every verdict, score, translation and passage shown comes from the engine (live pipeline or its own cache)
+# or from the project's curated KB. Nothing is invented by the UI.
 UI_FONTS_HEAD = (
     "<link rel='preconnect' href='https://fonts.googleapis.com'>"
     "<link rel='preconnect' href='https://fonts.gstatic.com' crossorigin>"
     "<link rel='stylesheet' href='https://fonts.googleapis.com/css2?"
-    "family=UnifrakturMaguntia&family=Anton&family=Libre+Baskerville:ital,wght@0,400;0,700;1,700&family=Playfair+Display:ital,wght@0,700;0,900;1,700"
-    "&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400"
-    "&family=Oswald:wght@500;700&family=Noto+Serif+Devanagari:wght@400;600;700"
-    "&family=Noto+Naskh+Arabic:wght@400;600;700&display=swap'>"
+    "family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600;700;800"
+    "&family=Noto+Sans+Devanagari:wght@400;600;700&family=Noto+Sans+Arabic:wght@400;600;700&display=swap'>"
 )
 
-# Runs once on page load: forces the light paper look and installs the page-turning navigator.
-UI_APP_JS = """
-() => {
-  const dropDark = () => { document.body.classList.remove('dark');
-    document.querySelectorAll('.dark').forEach(e => e.classList.remove('dark')); };
-  dropDark(); setTimeout(dropDark, 300);
-  if (window.__pvInstalled) return; window.__pvInstalled = true;
-
-  /* ---- Motion: one progress value p (0..1) drives everything, eased with the same curve the Thryd app
-     uses in framer-motion: cubic-bezier(0.22, 1, 0.36, 1). ---- */
-  const bezier = (x1, y1, x2, y2) => {
-    const A = (a, b) => 1 - 3 * b + 3 * a, B = (a, b) => 3 * b - 6 * a, C = a => 3 * a;
-    const calc = (t, a, b) => ((A(a, b) * t + B(a, b)) * t + C(a)) * t;
-    const slope = (t, a, b) => 3 * A(a, b) * t * t + 2 * B(a, b) * t + C(a);
-    return x => {
-      if (x <= 0) return 0; if (x >= 1) return 1;
-      let t = x;
-      for (let i = 0; i < 8; i++) { const s = slope(t, x1, x2); if (Math.abs(s) < 1e-6) break; t -= (calc(t, x1, x2) - x) / s; }
-      let lo = 0, hi = 1;
-      for (let i = 0; i < 20 && Math.abs(calc(t, x1, x2) - x) > 1e-5; i++) {
-        if (calc(t, x1, x2) < x) lo = t; else hi = t; t = (lo + hi) / 2; }
-      return calc(t, y1, y2);
-    };
-  };
-  const EASE = bezier(0.22, 1, 0.36, 1);          // Thryd's curve: snapping home after a drag / swipe
-  const EASE_TURN = bezier(0.6, 0.02, 0.3, 1);     // full page turn: gentle lift, smooth sweep, soft landing
-  const animate = (from, to, ms, onUpdate, ease = EASE) => new Promise(res => {
-    const t0 = performance.now();
-    const frame = now => { const k = Math.min(1, (now - t0) / ms); onUpdate(from + (to - from) * ease(k));
-      if (k < 1) requestAnimationFrame(frame); else res(); };
-    requestAnimationFrame(frame);
-  });
-
-  const ORDER = ['cover', 'check', 'world', 'translate', 'guide'];
-  const spread = id => document.getElementById('pv-spread-' + id);
-  const pagesOf = el => [el.querySelector('.np-left'), el.querySelector('.np-right')];
-  const host = () => document.querySelector('.gradio-container') || document.body;
-  const narrow = () => window.innerWidth < 900;
-  let current = 'cover', busy = false;
-
-  /* A newspaper never scrolls: each page is scaled (CSS zoom) just enough for its content to fit the sheet. */
-  const fitPage = pg => {
-    if (narrow()) { pg.style.removeProperty('--fit'); return; }
-    pg.style.setProperty('--fit', '1');
-    for (let i = 0; i < 3; i++) {
-      const need = pg.scrollHeight, have = pg.clientHeight;
-      if (need <= have + 1) break;
-      const cur = parseFloat(pg.style.getPropertyValue('--fit')) || 1;
-      pg.style.setProperty('--fit', Math.max(0.78, cur * (have / need) * 0.995).toFixed(4));
-    }
-  };
-  const fitAll = () => document.querySelectorAll('.np-spread.pv-active .np-page, #pv-spread-cover:not(.pv-inactive) .np-page').forEach(fitPage);
-  let fitQueued = false;
-  const queueFit = () => { if (fitQueued) return; fitQueued = true; requestAnimationFrame(() => { fitQueued = false; fitAll(); }); };
-  window.addEventListener('resize', queueFit);
-  new MutationObserver(muts => { if (muts.some(m => !(m.target.closest && m.target.closest('.np-leaf, .np-under, .np-rail')))) queueFit(); })
-    .observe(document.body, { childList: true, subtree: true, characterData: true });
-  if (document.fonts) document.fonts.ready.then(queueFit);
-
-  const show = id => { ORDER.forEach(p => { const el = spread(p); if (!el) return;
-    el.classList.toggle('pv-active', p === id); el.classList.toggle('pv-inactive', p !== id); }); fitAll(); };
-
-  const layer = (cls, left, top, w, h) => { const d = document.createElement('div'); d.className = cls;
-    Object.assign(d.style, { left: left + 'px', top: top + 'px', width: w + 'px', height: h + 'px' }); return d; };
-  const cloneOf = (src, W, H, x, y) => {
-    const c = src.cloneNode(true); c.removeAttribute('id'); c.querySelectorAll('[id]').forEach(n => n.removeAttribute('id'));
-    c.classList.add('np-clone'); c.classList.remove('np-settle-f', 'np-settle-b');
-    Object.assign(c.style, { position: 'absolute', left: (-x) + 'px', top: (-y) + 'px', height: (src.offsetHeight || H) + 'px',
-      margin: '0', transform: 'none', opacity: '1', visibility: 'visible' });
-    ['width', 'max-width', 'min-width'].forEach(k => c.style.setProperty(k, k === 'width' ? W + 'px' : (k === 'max-width' ? 'none' : '0'), 'important'));
-    c.style.setProperty('flex', 'none', 'important');
-    return c; };
-  const syncScroll = (clone, src) => { if (src.scrollTop) clone.scrollTop = src.scrollTop; };
-
-  /* A newsprint leaf made of N vertical strips chained together: each strip hinges on the previous one, so the
-     sheet BENDS (the free edge trails behind) instead of turning as one stiff board. Faces carry slices of the
-     page clones; per-strip shading follows the curve. */
-  function buildLeaf(rect, H, fwd, liftEl, landEl, offY) {
-    const N = 10, W = rect.width, w = W / N;
-    const leaf = layer('np-leaf', rect.left, rect.top, W, H);
-    leaf.style.perspective = '2400px';
-    leaf.style.perspectiveOrigin = fwd ? '0% 50%' : '100% 50%';
-    const strips = []; let parent = leaf;
-    for (let i = 0; i < N; i++) {
-      const st = document.createElement('div'); st.className = 'np-strip';
-      const left = i === 0 ? (fwd ? 0 : W - w) : (fwd ? w : -w);
-      Object.assign(st.style, { left: left + 'px', top: '0px', width: (w + 0.8) + 'px', height: H + 'px',
-        transformOrigin: fwd ? 'left center' : 'right center' });
-      const fx = fwd ? i * w : W - (i + 1) * w, bx = fwd ? W - (i + 1) * w : i * w;
-      const mk = (src, x, y, back) => { const f = document.createElement('div'); f.className = 'np-face' + (back ? ' np-back' : '');
-        const c = cloneOf(src, W, H, x, y); f.appendChild(c); syncScroll(c, src);
-        const sh = document.createElement('div'); sh.className = 'np-shade'; f.appendChild(sh); st.appendChild(f); return sh; };
-      const fs = mk(liftEl, fx, offY, false), bs = landEl ? mk(landEl, bx, 0, true) : null;
-      parent.appendChild(st); strips.push({ st, fs, bs }); parent = st;
-    }
-    // base angle (deg, signed) + how far the free edge lags behind (deg)
-    const pose = (base, lag, lift) => {
-      const s = fwd ? -1 : 1, k = lag / (N - 1);
-      strips.forEach((t, i) => {
-        const rel = i === 0 ? base : -s * k * (0.6 + 0.8 * i / (N - 1));
-        t.st.style.transform = i === 0 ? `translateZ(${lift}px) rotateY(${rel}deg)` : `rotateY(${rel}deg)`;
-        let cum = base; for (let j = 1; j <= i; j++) cum += -s * k * (0.6 + 0.8 * j / (N - 1));
-        const a = Math.abs(cum) * Math.PI / 180, sh = Math.pow(Math.abs(Math.sin(a)), 1.4);
-        t.fs.style.opacity = (Math.abs(cum) < 90 ? sh * 0.38 : 0).toFixed(3);
-        if (t.bs) t.bs.style.opacity = (Math.abs(cum) >= 90 ? sh * 0.32 : 0).toFixed(3);
-      });
-    };
-    return { leaf, pose };
-  }
-
-  function finishTurn(set, target, fwd, cleanup, landSpread) {
-    return async p0 => {
-      if (p0 < 0.02) await animate(0, 1, 1250, set, EASE_TURN);
-      else await animate(p0, 1, 450 + 500 * (1 - p0), set);
-      cleanup(); current = target; settle(landSpread, fwd); refreshChrome();
-    };
-  }
-
-  /* Turning between two-page spreads (and phone single pages) */
-  function prepare(target) {
-    if (!narrow() && (current === 'cover' || target === 'cover')) return prepareCover(target);
-    const fwd = ORDER.indexOf(target) > ORDER.indexOf(current), s = fwd ? -1 : 1, single = narrow();
-    const cur = spread(current), nxt = spread(target), [cL, cR] = pagesOf(cur);
-    const lift = single ? (cL || cur) : (fwd ? cR : cL), keep = single ? null : (fwd ? cL : cR);
-    const r = lift.getBoundingClientRect(), rk = keep ? keep.getBoundingClientRect() : null;
-    const top = Math.max(r.top, 0), offY = top - r.top;
-    const H = Math.max(160, Math.min(window.innerHeight - top, Math.max(r.bottom, rk ? rk.bottom : 0) - top));
-
-    let under = null;
-    if (keep) { under = layer('np-under', rk.left, top, rk.width, H); const c = cloneOf(keep, rk.width, H, 0, offY);
-      under.appendChild(c); syncScroll(c, keep); }
-    const cast = layer('np-cast', r.left, top, r.width, H);
-    cast.style.background = `linear-gradient(${fwd ? 'to right' : 'to left'}, rgba(20,12,4,.5), rgba(20,12,4,0) 70%)`;
-    show(target);
-    const [nL, nR] = pagesOf(nxt), land = single ? null : (fwd ? nL : nR);
-    const { leaf, pose } = buildLeaf({ left: r.left, top, width: r.width }, H, fwd, lift, land, offY);
-    const h = host(); h.appendChild(cast); if (under) h.appendChild(under); h.appendChild(leaf);
-
-    const set = p => {
-      const q = single ? p * 0.6 : p, curl = Math.sin(q * Math.PI);
-      pose(s * 180 * q, 70 * curl, 30 * curl);
-      cast.style.opacity = (single ? curl : (q < 0.5 ? curl : 0)).toFixed(3);
-      if (under) under.style.filter = `brightness(${1 - Math.max(0, q - 0.5) * 0.3})`;
-      if (single) leaf.style.opacity = String(1 - Math.max(0, (p - 0.55) / 0.45));
-    };
-    set(0);
-    const cleanup = () => { leaf.remove(); cast.remove(); if (under) under.remove(); };
-    return { fwd, set, finish: finishTurn(set, target, fwd, cleanup, nxt),
-      cancel: async p0 => { await animate(p0, 0, 280 + 320 * p0, set); show(current); cleanup(); } };
-  }
-
-  /* Opening the folded cover: it slides from the centre onto the right half, then turns over the fold and lands as
-     the left page of the spread underneath. Closing plays the same motion backwards. */
-  function prepareCover(target) {
-    const opening = current === 'cover';
-    const spreadId = opening ? target : current;
-    const cover = spread('cover').querySelector('.np-page'), sp = spread(spreadId);
-    show(spreadId); sp.style.visibility = 'hidden';
-    const [L, R] = pagesOf(sp); const rR = R.getBoundingClientRect(), H = rR.height, top = Math.max(rR.top, 0);
-    const rS = sp.getBoundingClientRect();
-    show(current); sp.style.visibility = '';
-    // the closed cover sits centred on the desk with the same size as one page (works even while it is hidden)
-    const dx = (rS.left + (rS.width - rR.width) / 2) - rR.left;
-    const { leaf, pose } = buildLeaf({ left: rR.left, top, width: rR.width }, H, true, cover, L, 0);
-    const cast = layer('np-cast', rR.left, top, rR.width, H);
-    cast.style.background = 'linear-gradient(to right, rgba(20,12,4,.5), rgba(20,12,4,0) 70%)';
-    show(spreadId); sp.classList.add('np-opening');
-    const h = host(); h.appendChild(cast); h.appendChild(leaf);
-    const SLIDE = 0.28;
-    const setOpen = u => {          // u: 0 = closed cover in the centre, 1 = fully open spread
-      const a = Math.min(1, u / SLIDE), slide = 1 - (1 - a) * (1 - a) * (1 - a);
-      leaf.style.transform = `translateX(${dx * (1 - slide)}px)`;
-      sp.style.setProperty('--np-open', u >= SLIDE ? '1' : '0');
-      const q = Math.max(0, (u - SLIDE) / (1 - SLIDE)), curl = Math.sin(q * Math.PI);
-      pose(-180 * q, 60 * curl, 26 * curl);
-      cast.style.opacity = (q < 0.5 ? curl : 0).toFixed(3);
-    };
-    const set = p => setOpen(opening ? p : 1 - p);
-    set(0);
-    const cleanup = () => { leaf.remove(); cast.remove(); sp.classList.remove('np-opening'); sp.style.removeProperty('--np-open'); };
-    const landTarget = opening ? spreadId : 'cover';
-    return { fwd: opening, set,
-      finish: async p0 => {
-        if (p0 < 0.02) await animate(0, 1, 1500, set, EASE_TURN); else await animate(p0, 1, 500 + 600 * (1 - p0), set);
-        cleanup(); show(landTarget); current = landTarget; settle(spread(landTarget), opening); refreshChrome(); },
-      cancel: async p0 => { await animate(p0, 0, 300 + 350 * p0, set); cleanup(); show(current); } };
-  }
-
-  function settle(sp, fwd) {
-    if (!sp) return;
-    const [L, R] = pagesOf(sp), el = (narrow() || !L) ? sp : (fwd ? L : R), cls = fwd ? 'np-settle-f' : 'np-settle-b';
-    if (!el) return; el.classList.add(cls); setTimeout(() => el.classList.remove(cls), 700);
-  }
-
-  const neighbour = dir => ORDER[ORDER.indexOf(current) + dir];
-  window.pvDebugTurn = target => prepare(target);   // used only by automated visual checks
-  window.pvGo = async target => {
-    if (busy || !target || target === current || !spread(target)) return;
-    busy = true; hideHint();
-    try { const t = prepare(target); await t.finish(0); } finally { busy = false; }
-  };
-
-  /* ---- Drag / touch swipe: the leaf follows the pointer, then eases home ---- */
-  let drag = null;
-  const NO_SWIPE = 'input, textarea, button, select, a, summary, label, [role=slider], .np-noswipe, .gradio-slider';
-  document.addEventListener('pointerdown', e => {
-    if (busy || e.button > 0 || !e.target.closest('.np-spread') || e.target.closest(NO_SWIPE)) return;
-    drag = { x: e.clientX, y: e.clientY, id: e.pointerId, turn: null, p: 0, hist: [] };
-  });
-  document.addEventListener('pointermove', e => {
-    if (!drag || e.pointerId !== drag.id) return;
-    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-    if (!drag.turn) {
-      if (Math.abs(dy) > 26 && Math.abs(dy) > Math.abs(dx)) { drag = null; return; }
-      if (Math.abs(dx) < 12) return;
-      const target = neighbour(dx < 0 ? 1 : -1);
-      if (!target) { drag = null; return; }
-      busy = true; hideHint(); window.getSelection()?.removeAllRanges(); document.body.classList.add('np-dragging');
-      drag.turn = prepare(target); drag.w = narrow() ? window.innerWidth : window.innerWidth / 2;
-    }
-    drag.p = Math.max(0, Math.min(1, (drag.turn.fwd ? -dx : dx) / (drag.w * 1.25)));
-    drag.hist.push([performance.now(), e.clientX]); if (drag.hist.length > 6) drag.hist.shift();
-    drag.turn.set(drag.p); e.preventDefault();
-  }, { passive: false });
-  const endDrag = async e => {
-    if (!drag || (e && e.pointerId !== drag.id)) return;
-    const d = drag; drag = null; document.body.classList.remove('np-dragging');
-    if (!d.turn) return;
-    const [t0, x0] = d.hist[0] || [0, 0], [t1, x1] = d.hist[d.hist.length - 1] || [1, 0];
-    const v = (x1 - x0) / Math.max(1, t1 - t0), fling = d.turn.fwd ? v < -0.35 : v > 0.35;
-    try { if (d.p > 0.33 || (fling && d.p > 0.03)) await d.turn.finish(d.p); else await d.turn.cancel(d.p); }
-    finally { busy = false; }
-  };
-  document.addEventListener('pointerup', endDrag); document.addEventListener('pointercancel', endDrag);
-
-  /* ---- Laptop trackpad two-finger swipe (horizontal wheel), scrubbed live like the Thryd deck ---- */
-  let wheel = null, wheelTimer = 0;
-  document.addEventListener('wheel', e => {
-    if (!e.target.closest('.np-spread') || Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
-    if (busy && !wheel) return;
-    e.preventDefault();
-    if (!wheel) {
-      if (Math.abs(e.deltaX) < 4) return;
-      const target = neighbour(e.deltaX > 0 ? 1 : -1); if (!target) return;
-      busy = true; hideHint(); wheel = { acc: 0, turn: prepare(target), w: narrow() ? window.innerWidth : window.innerWidth / 2 };
-    }
-    wheel.acc += wheel.turn.fwd ? e.deltaX : -e.deltaX;
-    wheel.p = Math.max(0, Math.min(1, wheel.acc / (wheel.w * 0.9)));
-    wheel.turn.set(wheel.p);
-    clearTimeout(wheelTimer);
-    wheelTimer = setTimeout(async () => { const w = wheel; wheel = null;
-      try { if (w.p > 0.18) await w.turn.finish(w.p); else await w.turn.cancel(w.p); } finally { busy = false; } }, 120);
-  }, { passive: false });
-
-  /* ---- Keyboard, index links, edge arrows and the swipe hint ---- */
-  document.addEventListener('keydown', e => {
-    if (e.target.closest && e.target.closest('input, textarea, select, [contenteditable]')) return;
-    if (e.key === 'ArrowRight') window.pvGo(neighbour(1));
-    if (e.key === 'ArrowLeft') window.pvGo(neighbour(-1));
-    if (e.key === 'Enter' && e.target.closest && e.target.closest('[data-pv-go]')) window.pvGo(e.target.closest('[data-pv-go]').getAttribute('data-pv-go'));
-  });
-  document.addEventListener('click', e => {
-    const t = e.target.closest('[data-pv-go]'); if (t) { e.preventDefault(); window.pvGo(t.getAttribute('data-pv-go')); }
-  });
-  const hint = document.createElement('div'); hint.className = 'np-hint';
-  hint.innerHTML = "<span class='hand'>☞</span> Swipe or drag the paper to turn the page &nbsp;·&nbsp; ← → keys work too";
-  document.body.appendChild(hint);
-  function hideHint() { hint.classList.add('gone'); }
-  function refreshChrome() {}
-
-  /* ---- Opening ceremony: a rolled paper tied with a red ribbon is delivered, untied and unrolled into the cover,
-     then the little papers are thrown out onto the piles at both sides. Click anywhere to skip. ---- */
-  const SMOOTH = 'cubic-bezier(.22,1,.36,1)';
-  async function playIntro() {
-    const cover = document.querySelector('#pv-spread-cover .np-coverpage');
-    if (!cover || window.__pvIntroDone) { document.body.classList.add('pv-cover-shown', 'pv-ready'); return; }
-    window.__pvIntroDone = true;
-    busy = true;
-    const anims = []; let skipped = false;
-    const run = (el, frames, opts) => { const a = el.animate(frames, Object.assign({ fill: 'both' }, opts)); anims.push(a); return a.finished.catch(() => {}); };
-    const skip = () => { skipped = true; anims.forEach(a => { try { a.finish(); } catch (e) {} }); };
-    document.addEventListener('pointerdown', skip, { once: true });
-
-    const rc = cover.getBoundingClientRect();
-    const cx = rc.left + rc.width / 2, cyC = rc.top + rc.height / 2;
-    const foldH = Math.round(Math.max(150, rc.height * 0.27)), half = foldH / 2;
-    const stage = document.createElement('div'); stage.className = 'np-intro';
-    stage.innerHTML = `
-      <div class='np-fold' style='width:${rc.width}px;height:${foldH}px;left:${rc.left}px;top:${cyC - half}px'>
-        <div class='np-flap top'><div class='mast'>The PolyVerity Times</div><div class='rule'></div></div>
-        <div class='np-flap bot'><div class='lines'></div></div>
-        <div class='np-ribbon'>
-          <div class='band'></div>
-          <div class='loop l'></div><div class='loop r'></div>
-          <div class='tail l'></div><div class='tail r'></div>
-          <div class='knot'></div>
-        </div>
-      </div>
-      <div class='np-intro-caption'>Today's edition has arrived</div>`;
-    document.body.appendChild(stage);
-    const fold = stage.querySelector('.np-fold');
-    const q = sel => stage.querySelector(sel), cap = q('.np-intro-caption');
-    const fTop = q('.np-flap.top'), fBot = q('.np-flap.bot');
-
-    // 1. delivery: the folded paper is tossed onto the desk and settles with a soft bounce
-    run(cap, [{ opacity: 0, transform: 'translate(-50%, 10px)' }, { opacity: 1, transform: 'translate(-50%, 0)' }], { duration: 600, delay: 300, easing: SMOOTH });
-    await run(fold, [
-      { transform: 'translateY(-75vh) rotate(-16deg) scale(.9)', opacity: 0 },
-      { transform: 'translateY(16px) rotate(2.5deg) scale(1)', opacity: 1, offset: .7 },
-      { transform: 'translateY(-5px) rotate(-.8deg)', offset: .86 },
-      { transform: 'translateY(0) rotate(0deg)', opacity: 1 }], { duration: 950, easing: 'cubic-bezier(.3,.7,.3,1)' });
-    if (!skipped) await new Promise(r => setTimeout(r, 350));
-
-    // 2. untie: bow loops spin loose, tails drop, the band slips off
-    await Promise.all([
-      run(q('.loop.l'), [{ transform: 'rotate(-35deg)', opacity: 1 }, { transform: 'translate(-60px,-70px) rotate(-260deg) scale(.4)', opacity: 0 }], { duration: 800, easing: SMOOTH }),
-      run(q('.loop.r'), [{ transform: 'rotate(35deg)', opacity: 1 }, { transform: 'translate(60px,-70px) rotate(260deg) scale(.4)', opacity: 0 }], { duration: 800, easing: SMOOTH }),
-      run(q('.knot'), [{ transform: 'scale(1)', opacity: 1 }, { transform: 'scale(0)', opacity: 0 }], { duration: 500, delay: 150, easing: SMOOTH }),
-      run(q('.tail.l'), [{ transform: 'rotate(18deg)', opacity: 1 }, { transform: 'translate(-30px,180px) rotate(70deg)', opacity: 0 }], { duration: 900, delay: 120, easing: 'cubic-bezier(.5,0,.75,0)' }),
-      run(q('.tail.r'), [{ transform: 'rotate(-18deg)', opacity: 1 }, { transform: 'translate(30px,180px) rotate(-70deg)', opacity: 0 }], { duration: 900, delay: 120, easing: 'cubic-bezier(.5,0,.75,0)' }),
-      run(q('.band'), [{ transform: 'translateY(0) scaleY(1)', opacity: 1 }, { transform: 'translateY(170px) scaleY(.6)', opacity: 0 }], { duration: 850, delay: 350, easing: 'cubic-bezier(.5,0,.75,0)' }),
-      run(cap, [{ opacity: 1 }, { opacity: 0 }], { duration: 500, delay: 300 }),
-    ]);
-    if (!skipped) await new Promise(r => setTimeout(r, 200));
-
-    // 3. unfold: the paper opens from the middle crease towards both ends at once
-    const D = rc.height / 2, OPEN = 1300, EASE_OPEN = 'cubic-bezier(.5,.05,.25,1)';
-    document.body.classList.add('pv-unrolling');
-    await Promise.all([
-      run(cover, [{ clipPath: 'inset(50% 0 50% 0)' }, { clipPath: 'inset(0% 0 0% 0)' }], { duration: OPEN, easing: EASE_OPEN }),
-      run(fTop, [
-        { transform: 'translateY(0) perspective(900px) rotateX(0deg)', opacity: 1 },
-        { transform: `translateY(${-D * 0.9}px) perspective(900px) rotateX(58deg)`, opacity: 1, offset: .88 },
-        { transform: `translateY(${-D}px) perspective(900px) rotateX(78deg)`, opacity: 0 }], { duration: OPEN, easing: EASE_OPEN }),
-      run(fBot, [
-        { transform: 'translateY(0) perspective(900px) rotateX(0deg)', opacity: 1 },
-        { transform: `translateY(${D * 0.9}px) perspective(900px) rotateX(-58deg)`, opacity: 1, offset: .88 },
-        { transform: `translateY(${D}px) perspective(900px) rotateX(-78deg)`, opacity: 0 }], { duration: OPEN, easing: EASE_OPEN }),
-    ]);
-    document.body.classList.add('pv-cover-shown'); document.body.classList.remove('pv-unrolling');
-    anims.length = 0; cover.getAnimations().forEach(a => a.cancel());
-    stage.remove();
-
-    // 4. throw-out: the little papers fly from the paper to the piles on both sides
-    document.body.classList.add('pv-ready', 'pv-throwing');
-    const minis = [...document.querySelectorAll('.np-mini')];
-    const flights = minis.map((m, i) => {
-      const r = m.getBoundingClientRect(), dx = cx - (r.left + r.width / 2), dy = cyC - (r.top + r.height / 2);
-      const spin = (i % 2 ? 1 : -1) * (220 + (i * 47) % 160);
-      return run(m, [
-        { translate: `${dx}px ${dy}px`, scale: '0.15', rotate: `${spin}deg`, opacity: 0 },
-        { opacity: 1, offset: 0.15 },
-        { translate: `${dx * 0.08}px ${dy * 0.08 - 30}px`, scale: '1.08', rotate: `${spin * 0.06}deg`, offset: 0.8 },
-        { translate: '0px 0px', scale: '1', rotate: '0deg', opacity: 1 }],
-        { duration: 1000, delay: 80 * (i % 10), easing: SMOOTH, fill: 'backwards' });
-    });
-    await Promise.all(flights);
-    document.body.classList.remove('pv-throwing');
-    document.removeEventListener('pointerdown', skip);
-    busy = false;
-  }
-
-  const init = () => { if (!spread('cover')) return setTimeout(init, 100); show('cover'); refreshChrome();
-    (document.fonts ? document.fonts.ready : Promise.resolve()).then(() => setTimeout(playIntro, 250)); };
-  init();
-}
-"""
-
-UI_CSS = """
-:root { --ink:#1a1714; --ink-2:#38322c; --ink-3:#5a5249; --paper:#e9dabb; --paper-2:#dccaa4; --paper-3:#f1e6cc;
-  --np-noise:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .22  0 0 0 0 .18  0 0 0 0 .12  0 0 0 .13 0'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>");
-  --np-fibre:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='420' height='420'><filter id='f'><feTurbulence type='fractalNoise' baseFrequency='.012 .42' numOctaves='2' seed='7' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .35  0 0 0 0 .28  0 0 0 0 .18  0 0 0 .07 0'/></filter><rect width='100%25' height='100%25' filter='url(%23f)'/></svg>");
-  --np-mottle:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='600' height='600'><filter id='m'><feTurbulence type='fractalNoise' baseFrequency='.006' numOctaves='2' seed='3' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .55  0 0 0 0 .45  0 0 0 0 .25  0 0 0 .10 0'/></filter><rect width='100%25' height='100%25' filter='url(%23m)'/></svg>");
-  --np-crease:linear-gradient(180deg, transparent 49.55%, rgba(60,45,25,.10) 49.9%, rgba(255,255,250,.55) 50.15%, transparent 50.6%);
-  --np-aging:radial-gradient(circle at 16% 78%, rgba(140,92,35,.13), transparent 16%), radial-gradient(circle at 84% 14%, rgba(140,92,35,.10), transparent 13%), radial-gradient(circle at 62% 58%, rgba(140,92,35,.06), transparent 22%), radial-gradient(ellipse at 50% 45%, transparent 48%, rgba(125,80,28,.34) 100%);
-  --red:#b91c1c;
-  --serif:'Source Serif 4','Noto Serif Devanagari','Noto Naskh Arabic',Georgia,'Times New Roman',serif;
-  --head:'Playfair Display','Noto Serif Devanagari','Noto Naskh Arabic',Georgia,serif;
-  --label:'Oswald','Arial Narrow','Noto Serif Devanagari',sans-serif;
-  --gothic:'UnifrakturMaguntia','Old English Text MT',var(--head);
-  --display:'Anton','Oswald',Impact,'Arial Narrow',sans-serif;
-  --bask:'Libre Baskerville','Playfair Display',Georgia,serif; }
-
-/* ---------- The desk ---------- */
-body, gradio-app { background-color: #241c17 !important;
-  background-image: radial-gradient(ellipse at 50% 0%, rgba(255,214,150,.18), transparent 60%),
-    repeating-linear-gradient(92deg, rgba(255,255,255,.018) 0 2px, transparent 2px 9px),
-    linear-gradient(180deg, #3a2d24, #1c1511) !important; background-attachment: fixed !important; }
-.gradio-container, .dark .gradio-container, .gradio-container.dark {
-  background: transparent !important; max-width: none !important; width: 100% !important; margin: 0 !important; padding-left: 76px !important; padding-right: 76px !important;
-  font-family: var(--serif) !important; padding-top: 26px !important;
-  --body-text-color: #1a1714; --body-text-color-subdued: #5a5249; --block-title-text-color: #1a1714;
-  --block-label-text-color: #38322c; --block-info-text-color: #5a5249;
-  --block-background-fill: transparent; --background-fill-primary: #fffaf0; --background-fill-secondary: #efe5cf;
-  --border-color-primary: #1a1714; --input-background-fill: #fffaf0; --input-background-fill-focus: #ffffff;
-  --input-border-color: #1a1714; --input-border-color-focus: #b91c1c; --color-accent: #b91c1c; --color-accent-soft: #f5e1d8;
-  --body-text-size: 19px; --input-text-size: 21px; --block-label-text-size: 17px; --block-info-text-size: 16px;
-  --block-title-text-size: 18px; --slider-color: #1a1714; --block-border-width: 0px; --block-shadow: none;
-  --layout-gap: 14px; --block-padding: 0px; --block-radius: 2px;
-}
-footer { opacity: .8; } footer, footer * { color: #e7dcc7 !important; }
-.pv-bare, .pv-bare > div { background: transparent !important; border: none !important; box-shadow: none !important; padding: 0 !important; }
-
-/* ---------- The open broadsheet (two-page spread with a centre fold) ---------- */
-.np-spread { gap: 0 !important; flex-wrap: nowrap !important; align-items: stretch !important; position: relative;
-  touch-action: pan-y; border-radius: 4px;
-  box-shadow: 0 2px 0 #e6d9bd, 0 4px 0 #d6c7a5, 0 6px 0 #c6b58f, 0 40px 90px rgba(0,0,0,.65) !important; }
-#pv-spread-check:not(.pv-active), #pv-spread-world:not(.pv-active), #pv-spread-translate:not(.pv-active),
-#pv-spread-guide:not(.pv-active), #pv-spread-cover.pv-inactive { display: none !important; }
-.np-page { background-color: var(--paper) !important; color: var(--ink); position: relative; min-width: 0 !important;
-  padding: 30px 40px 40px !important; border: none !important; flex: 1 1 0 !important; }
-.np-left { border-radius: 4px 0 0 4px !important;
-  background-image: var(--np-noise), var(--np-fibre), var(--np-mottle), var(--np-crease), var(--np-aging),
-    linear-gradient(90deg, rgba(0,0,0,.06), transparent 3%, transparent 86%, rgba(60,40,20,.12) 95%, rgba(30,20,10,.30) 100%) !important;
-  background-size: 240px 240px, 420px 420px, 600px 600px, 100% 100%, 100% 100%, 100% 100% !important; }
-.np-right { border-radius: 0 4px 4px 0 !important;
-  background-image: var(--np-noise), var(--np-fibre), var(--np-mottle), var(--np-crease), var(--np-aging),
-    linear-gradient(90deg, rgba(30,20,10,.32) 0%, rgba(60,40,20,.12) 5%, transparent 14%, transparent 97%, rgba(0,0,0,.06)) !important;
-  background-size: 240px 240px, 420px 420px, 600px 600px, 100% 100%, 100% 100%, 100% 100% !important; }
-/* ink soaks slightly into newsprint */
-.np-page .np, .np-page .np * { text-shadow: 0 0 .5px rgba(26,23,20,.35); }
-.np-page .np-stamp, .np-page .np-stamp * { text-shadow: none; }
-/* a peeling corner on the right page invites the reader to turn it */
-.np-spread::after { content: ''; position: absolute; z-index: 5; right: 0; bottom: 0; width: 54px; height: 54px; pointer-events: none;
-  background: linear-gradient(315deg, #2a201a 0 48%, #e2d3b2 50%, #f3ead6 70%, #d9c9a6 100%);
-  border-top-left-radius: 6px; box-shadow: -4px -4px 10px rgba(0,0,0,.15); animation: np-peel 3.2s cubic-bezier(.22,1,.36,1) infinite; }
-@keyframes np-peel { 0%, 60%, 100% { width: 46px; height: 46px; } 75% { width: 74px; height: 74px; } }
-
-/* page-turn layers (built by the page-turn script) */
-.np-leaf { position: fixed; z-index: 60; transform-style: preserve-3d; pointer-events: none; will-change: transform; }
-.np-face { position: absolute; inset: 0; overflow: hidden; backface-visibility: hidden; -webkit-backface-visibility: hidden;
-  background: var(--paper); box-shadow: 0 0 40px rgba(0,0,0,.25); }
-.np-face.np-back { transform: rotateY(180deg); }
-.np-face > .np-clone { flex: none !important; border-radius: 0 !important; min-height: 100%; }
-.np-shade { position: absolute; inset: 0; pointer-events: none; opacity: 0; }
-.np-gloss { position: absolute; inset: -10% -60%; pointer-events: none; opacity: 0;
-  background: linear-gradient(100deg, transparent 38%, rgba(255,255,255,.38) 50%, transparent 62%); }
-.np-under { position: fixed; z-index: 59; overflow: hidden; pointer-events: none; background: var(--paper); }
-.np-under > .np-clone { border-radius: 0 !important; }
-.np-cast { position: fixed; z-index: 58; pointer-events: none; opacity: 0; }
-body.np-dragging, body.np-dragging * { user-select: none !important; cursor: grabbing !important; }
-.np-spread .np-page { cursor: grab; }
-.np-spread .np-page :is(input, textarea, button, select, summary, label) { cursor: auto; }
-.np-spread .np-page button { cursor: pointer; }
-
-/* the newsprint flops into place after landing */
-.np-settle-f { animation: np-settle-f .7s cubic-bezier(.22,1,.36,1); transform-origin: right center; }
-.np-settle-b { animation: np-settle-b .7s cubic-bezier(.22,1,.36,1); transform-origin: left center; }
-@keyframes np-settle-f { 0% { transform: perspective(2400px) rotateY(-9deg) skewY(.8deg); } 45% { transform: perspective(2400px) rotateY(2.5deg); }
-  75% { transform: perspective(2400px) rotateY(-.8deg); } 100% { transform: none; } }
-@keyframes np-settle-b { 0% { transform: perspective(2400px) rotateY(9deg) skewY(-.8deg); } 45% { transform: perspective(2400px) rotateY(-2.5deg); }
-  75% { transform: perspective(2400px) rotateY(.8deg); } 100% { transform: none; } }
-
-/* edge arrows + swipe hint */
-.np-arrow { position: fixed; top: 50%; z-index: 70; transform: translateY(-50%); display: flex; flex-direction: column;
-  align-items: center; gap: 4px; width: 56px; padding: 14px 0; border: 2px solid #f3ead6; border-radius: 999px;
-  background: rgba(26,23,20,.86); color: #f7f1e3; cursor: pointer; font-family: 'Oswald', sans-serif;
-  box-shadow: 0 10px 30px rgba(0,0,0,.45); transition: transform .5s cubic-bezier(.22,1,.36,1), opacity .4s ease, background .2s ease; }
-.np-arrow .sym { font-size: 38px; line-height: .8; }
-.np-arrow .txt { font-size: 10px; letter-spacing: 1px; text-transform: uppercase; writing-mode: vertical-rl; }
-.np-arrow.prev { left: 8px; } .np-arrow.next { right: 8px; }
-.np-arrow:hover { background: #b91c1c; transform: translateY(-50%) scale(1.08); }
-.np-arrow.off { opacity: 0; pointer-events: none; }
-.np-hint { position: fixed; left: 50%; bottom: 22px; z-index: 70; transform: translateX(-50%);
-  font-family: 'Oswald', sans-serif; font-size: 17px; letter-spacing: 1px; color: #f7f1e3; background: rgba(26,23,20,.9);
-  border: 2px solid #f3ead6; padding: 10px 22px; border-radius: 999px; box-shadow: 0 10px 30px rgba(0,0,0,.45);
-  transition: opacity .6s cubic-bezier(.22,1,.36,1), transform .6s cubic-bezier(.22,1,.36,1); white-space: nowrap; }
-.np-hint .hand { display: inline-block; animation: np-swipe 1.8s cubic-bezier(.22,1,.36,1) infinite; }
-@keyframes np-swipe { 0% { transform: translateX(14px); } 60%, 100% { transform: translateX(-14px); } }
-.np-hint.gone { opacity: 0; transform: translate(-50%, 30px); pointer-events: none; }
-
-/* ---------- Masthead ---------- */
-.np { font-family: var(--serif); color: var(--ink); }
-.np-ears { display: grid; grid-template-columns: 150px 1fr 150px; align-items: center; gap: 16px; }
-.np-ear { border: 2px solid var(--ink); padding: 8px 10px; font-family: var(--label); font-size: 13px;
-  letter-spacing: 1.5px; text-transform: uppercase; text-align: center; color: var(--ink-2); line-height: 1.35; }
-.np-ear b { display: block; font-family: var(--serif); font-size: 16px; letter-spacing: 0; text-transform: none; color: var(--ink); }
-.np-mast { font-family: var(--gothic); font-size: clamp(40px, 4.4vw, 82px); text-align: center; line-height: 1;
-  color: var(--ink); animation: np-ink 1.2s ease both; }
-@keyframes np-ink { from { opacity: 0; filter: blur(6px); letter-spacing: 8px; } to { opacity: 1; filter: none; } }
-.np-dateline { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 12px;
-  border-top: 4px double var(--ink); border-bottom: 1.5px solid var(--ink); padding: 8px 2px;
-  font-family: var(--label); font-size: 15px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--ink); }
-
-/* ---------- Front page ---------- */
-.np-h1 { font-family: var(--display); font-weight: 400; font-size: clamp(58px, 7vw, 124px); line-height: .92;
-  text-align: center; letter-spacing: 1px; text-transform: uppercase; margin: 14px 0 4px; color: var(--ink); }
-.np-h1 span { display: inline-block; animation: np-drop .7s cubic-bezier(.2,.9,.3,1.3) both; }
-.np-h1 span:nth-child(2) { animation-delay: .15s; } .np-h1 span:nth-child(3) { animation-delay: .3s; }
-.np-h1 span:nth-child(4) { animation-delay: .45s; } .np-h1 span:nth-child(5) { animation-delay: .6s; }
-.np-h1 span:nth-child(6) { animation-delay: .75s; } .np-h1 span:nth-child(7) { animation-delay: .9s; }
-@keyframes np-drop { from { opacity: 0; transform: translateY(-40px) rotate(-3deg); } to { opacity: 1; transform: none; } }
-.np-deck { font-family: var(--head); font-style: italic; font-weight: 700; font-size: clamp(20px, 2.3vw, 26px);
-  text-align: center; color: var(--ink-2); max-width: 840px; margin: 0 auto 22px; line-height: 1.35; }
-.np-rule { border: 0; border-top: 1.5px solid var(--ink); margin: 18px 0; }
-.np-lead-grid { display: grid; grid-template-columns: 1.7fr 1fr; gap: 30px; border-top: 4px double var(--ink); padding-top: 20px; }
-.np-byline { font-family: var(--label); font-size: 14px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--ink-3); margin-bottom: 10px; }
-.np-cols { column-count: 2; column-gap: 28px; column-rule: 1px solid #b8ab92; font-size: 19px; line-height: 1.62; text-align: justify; hyphens: auto; }
-.np-cols p { margin: 0 0 12px; }
-.np-cols p:first-child::first-letter { float: left; font-family: var(--head); font-weight: 900; font-size: 74px;
-  line-height: .82; padding: 6px 8px 0 0; color: var(--red); }
-.np-exhibit { border: 2px solid var(--ink); padding: 16px; background: var(--paper-3); position: relative;
-  box-shadow: 6px 6px 0 var(--ink); }
-.np-exhibit-lbl { font-family: var(--label); font-size: 14px; letter-spacing: 2px; text-transform: uppercase; color: var(--ink-3); }
-.np-exhibit-claim { font-family: var(--head); font-weight: 700; font-size: 25px; line-height: 1.25; margin: 10px 0 70px; }
-.np-exhibit .np-stamp { position: absolute; right: 18px; bottom: 74px; font-size: 40px; animation-delay: 1.1s; }
-.np-caption { font-style: italic; font-size: 16px; color: var(--ink-2); border-top: 1px solid var(--ink); padding-top: 8px; line-height: 1.45; }
-
-/* Rubber stamp */
-.np-stamp { display: inline-block; font-family: var(--label); font-weight: 700; text-transform: uppercase; letter-spacing: 3px;
-  color: var(--vc, var(--red)); border: 6px double var(--vc, var(--red)); padding: 8px 18px; border-radius: 8px;
-  transform: rotate(-11deg); line-height: 1.05; text-align: center; background: rgba(255,255,255,.35);
-  mix-blend-mode: multiply; animation: np-slam .55s cubic-bezier(.2,1.4,.4,1) both .2s;
-  -webkit-mask-image: radial-gradient(circle at 30% 40%, #000 60%, rgba(0,0,0,.82) 61%, #000 75%);
-          mask-image: radial-gradient(circle at 30% 40%, #000 60%, rgba(0,0,0,.82) 61%, #000 75%); }
-@keyframes np-slam { 0% { opacity: 0; transform: scale(3.2) rotate(-28deg); } 60% { opacity: 1; transform: scale(.92) rotate(-9deg); }
-  100% { opacity: 1; transform: scale(1) rotate(-11deg); } }
-
-/* Ticker */
-.np-ticker { display: flex; align-items: stretch; border: 2px solid var(--ink); margin: 24px 0 6px; overflow: hidden; background: var(--paper-3); }
-.np-ticker .lbl { flex: none; background: var(--red); color: #fff; font-family: var(--label); font-size: 16px; letter-spacing: 2px;
-  padding: 10px 14px; text-transform: uppercase; display: flex; align-items: center; gap: 8px; }
-.np-ticker .lbl i { width: 10px; height: 10px; border-radius: 50%; background: #fff; animation: np-blink 1s infinite; }
-@keyframes np-blink { 50% { opacity: .2; } }
-.np-ticker .track { overflow: hidden; flex: 1; display: flex; align-items: center; }
-.np-ticker .move { display: inline-flex; gap: 46px; white-space: nowrap; padding-left: 30px; font-size: 18px; font-weight: 600;
-  animation: np-scroll 38s linear infinite; }
-.np-ticker:hover .move { animation-play-state: paused; }
-@keyframes np-scroll { to { transform: translateX(-50%); } }
-
-/* Index: inside today's edition */
-.np-index-h { font-family: var(--label); font-size: 20px; letter-spacing: 3px; text-transform: uppercase; text-align: center;
-  border-top: 4px double var(--ink); border-bottom: 1.5px solid var(--ink); padding: 8px; margin: 26px 0 16px; }
-.np-index { display: grid; grid-template-columns: 1fr; gap: 0; }
-.np-index-item { padding: 12px 14px 14px; border-top: 1.5px solid var(--ink); cursor: pointer; display: grid; grid-template-columns: 110px 1fr; gap: 4px 16px;
-  transition: background .3s cubic-bezier(.22,1,.36,1), padding .3s cubic-bezier(.22,1,.36,1); }
-.np-index-item:first-child { border-top: none; }
-.np-index-item:hover { padding-left: 22px; }
-.np-index-item .np-index-page { grid-row: span 2; align-self: center; font-size: 17px; }
-.np-index-item:hover { background: rgba(185,28,28,.06); }
-.np-index-page { font-family: var(--label); font-size: 15px; letter-spacing: 2px; text-transform: uppercase; color: var(--red); }
-.np-index-title { font-family: var(--head); font-weight: 900; font-size: 30px; line-height: 1.1; margin: 4px 0 8px; }
-.np-index-desc { font-size: 18px; line-height: 1.5; color: var(--ink-2); }
-
-/* ---------- Buttons ---------- */
-.np-turn { font-family: var(--label) !important; font-size: 19px !important; letter-spacing: 1.5px !important; text-transform: uppercase;
-  min-height: 60px; border-radius: 3px !important; border: 2px solid var(--ink) !important; background: var(--paper-3) !important;
-  color: var(--ink) !important; box-shadow: 4px 4px 0 var(--ink) !important; transition: all .15s ease !important; }
-.np-turn:hover { background: var(--ink) !important; color: var(--paper) !important; transform: translate(-2px,-2px);
-  box-shadow: 6px 6px 0 var(--red) !important; }
-.np-go { font-family: var(--label) !important; font-size: 23px !important; letter-spacing: 2px !important; text-transform: uppercase;
-  min-height: 66px; border-radius: 3px !important; border: 2px solid var(--ink) !important; background: var(--ink) !important;
-  color: var(--paper) !important; box-shadow: 5px 5px 0 var(--red) !important; transition: all .15s ease !important; }
-.np-go:hover { transform: translate(-2px,-2px); box-shadow: 8px 8px 0 var(--red) !important; }
-.np-go:active { transform: translate(3px,3px); box-shadow: 1px 1px 0 var(--red) !important; }
-.np-clear { font-family: var(--label) !important; font-size: 18px !important; letter-spacing: 1.5px !important; text-transform: uppercase;
-  min-height: 66px; border-radius: 3px !important; border: 2px solid var(--ink) !important; background: transparent !important; color: var(--ink) !important; }
-.np-clip { font-family: var(--serif) !important; font-size: 18px !important; font-weight: 600 !important; text-align: left !important;
-  justify-content: flex-start !important; white-space: normal !important; line-height: 1.35 !important; min-height: 64px;
-  padding: 12px 16px !important; border-radius: 2px !important; border: 2px dashed var(--ink) !important;
-  background: var(--paper-3) !important; color: var(--ink) !important; transition: transform .15s ease, box-shadow .15s ease !important; }
-.np-clip:hover { transform: rotate(-1.2deg) translateY(-3px); box-shadow: 4px 6px 0 rgba(0,0,0,.18) !important; }
-.np-nav { gap: 8px !important; flex-wrap: wrap !important; margin: 4px 0 6px !important; }
-.np-nav-btn { font-family: var(--label) !important; font-size: 15px !important; letter-spacing: 1.2px !important; text-transform: uppercase;
-  border-radius: 2px !important; border: 1.5px solid var(--ink) !important; background: transparent !important; color: var(--ink) !important;
-  min-height: 44px; }
-.np-nav-btn:hover { background: rgba(26,23,20,.08) !important; }
-.np-nav-active { background: var(--ink) !important; color: var(--paper) !important; }
-
-/* Inputs on paper */
-.np-page textarea { font-family: var(--serif) !important; font-size: 22px !important; line-height: 1.55 !important;
-  background: var(--paper-3) !important; color: var(--ink) !important; border: 2px solid var(--ink) !important;
-  border-radius: 2px !important; padding: 14px 16px !important; }
-.np-page textarea:focus { box-shadow: 4px 4px 0 var(--red) !important; border-color: var(--ink) !important; }
-.np-page .label-wrap, .np-page .label-wrap span { font-family: var(--label) !important; font-size: 18px !important;
-  letter-spacing: 1.5px; text-transform: uppercase; color: var(--ink) !important; }
-
-/* ---------- Inner pages ---------- */
-.np-folio { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-family: var(--label); font-size: 14px;
-  letter-spacing: 1.5px; text-transform: uppercase; color: var(--ink-2); border-bottom: 1.5px solid var(--ink); padding-bottom: 6px; }
-.np-folio .g { font-family: var(--gothic); font-size: 24px; letter-spacing: 0; text-transform: none; color: var(--ink); }
-.np-section { font-family: var(--display); font-weight: 400; text-transform: uppercase; letter-spacing: .5px;
-  font-size: clamp(42px, 4.6vw, 76px); line-height: .95; margin: 16px 0 6px; }
-.np-section-deck { font-size: 20px; font-style: italic; color: var(--ink-2); margin: 0 0 14px; line-height: 1.5;
-  border-bottom: 4px double var(--ink); padding-bottom: 14px; }
-.np-step { font-family: var(--label); font-size: 18px; letter-spacing: 2px; text-transform: uppercase; color: var(--ink);
-  display: flex; align-items: center; gap: 10px; margin: 12px 0 4px; }
-.np-step .n { display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--red);
-  color: #fff; font-size: 16px; letter-spacing: 0; }
-.np-step-hint { font-size: 17px; color: var(--ink-3); margin: 0 0 6px 42px; font-style: italic; }
-
-/* Result article */
-.np-result { border-top: 4px double var(--ink); border-bottom: 1.5px solid var(--ink); padding: 18px 0 20px; margin-top: 18px;
-  animation: np-print .6s ease both; }
-@keyframes np-print { from { opacity: 0; clip-path: inset(0 0 100% 0); } to { opacity: 1; clip-path: inset(0 0 0 0); } }
-.np-kicker { font-family: var(--label); font-size: 16px; letter-spacing: 2.5px; text-transform: uppercase; color: var(--red); }
-.np-result-grid { display: grid; grid-template-columns: 1fr 260px; gap: 24px; align-items: center; }
-.np-claim { font-family: var(--head); font-weight: 900; font-size: clamp(26px, 3.4vw, 40px); line-height: 1.15; margin: 8px 0 12px; }
-.np-verdict-line { font-size: 21px; line-height: 1.55; margin: 0; }
-.np-stamp-wrap { display: grid; place-items: center; min-height: 190px; }
-.np-stamp.big { font-size: 38px; padding: 12px 22px; }
-.np-stamp.big .ic { display: block; font-size: 46px; line-height: 1; margin-bottom: 4px; }
-.np-meter-t { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: baseline; margin: 18px 0 8px;
-  font-family: var(--label); font-size: 17px; letter-spacing: 1.5px; text-transform: uppercase; }
-.np-meter-t b { font-family: var(--head); font-size: 30px; letter-spacing: 0; color: var(--vc); }
-.np-meter { position: relative; height: 22px; border: 2px solid var(--ink); background: var(--paper-3); }
-.np-meter > .fill { height: 100%; background-color: var(--vc);
-  background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.18) 0 6px, transparent 6px 12px);
-  transform-origin: left; animation: np-grow 1.1s cubic-bezier(.2,.8,.2,1) both .3s; }
-@keyframes np-grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
-.np-meter > .tick { position: absolute; top: -9px; width: 4px; height: 36px; background: var(--ink); }
-.np-meter-note { font-size: 16px; font-style: italic; color: var(--ink-3); margin-top: 8px; }
-.np-facts { margin-top: 14px; font-family: var(--label); font-size: 15px; letter-spacing: 1.2px; text-transform: uppercase; color: var(--ink-2); }
-.np-facts b { color: var(--ink); }
-details.np-more { margin-top: 12px; }
-details.np-more summary { cursor: pointer; font-family: var(--label); font-size: 17px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--red); }
-.np-prob { display: grid; grid-template-columns: 200px 1fr 60px; gap: 12px; align-items: center; margin-top: 10px; font-size: 18px; }
-.np-prob .bar { height: 12px; border: 1.5px solid var(--ink); background: var(--paper-3); }
-.np-prob .bar > i { display: block; height: 100%; }
-.np-tr { font-size: 18px; line-height: 1.55; color: var(--ink-2); border-left: 4px solid var(--red); padding: 4px 0 4px 14px; margin-top: 8px; }
-
-/* Sources */
-.np-src-h { font-family: var(--label); font-size: 20px; letter-spacing: 3px; text-transform: uppercase; margin: 26px 0 4px; }
-.np-src-sub { font-style: italic; font-size: 17px; color: var(--ink-3); margin: 0 0 12px; }
-.np-srcs { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 0; border-top: 1.5px solid var(--ink); }
-.np-src { padding: 14px 18px 16px; border-left: 1.5px solid var(--ink); animation: np-print .6s ease both; }
-.np-src:first-child { border-left: none; padding-left: 0; }
-.np-src.main { background: rgba(185,28,28,.05); }
-.np-src-top { font-family: var(--label); font-size: 14px; letter-spacing: 1.3px; text-transform: uppercase; color: var(--ink-2); line-height: 1.6; }
-.np-src-top .m { color: #fff; background: var(--red); padding: 1px 8px; margin-right: 6px; }
-.np-src-num { font-family: var(--head); font-weight: 900; font-size: 22px; margin: 4px 0 4px; }
-.np-src-text { font-size: 19px; line-height: 1.62; margin: 6px 0; }
-.np-strength { font-family: var(--label); font-size: 14px; letter-spacing: 1.2px; text-transform: uppercase; color: var(--ink-2); }
-.np-strength i { display: inline-block; width: 12px; height: 12px; border: 1.5px solid var(--ink); margin-right: 3px; vertical-align: -1px; }
-.np-strength i.on { background: var(--ink); }
-
-/* Empty / waiting */
-.np-wait { border: 2px dashed var(--ink); padding: 22px; margin-top: 16px; text-align: center; background: var(--paper-3); }
-.np-wait .big { font-family: var(--head); font-weight: 900; font-size: 30px; }
-.np-wait p { font-size: 19px; color: var(--ink-2); margin: 6px 0 0; }
-
-/* World desk */
-.np-sum { display: grid; grid-template-columns: 1fr 1fr; gap: 0; border: 2px solid var(--ink); margin-top: 16px; }
-.np-sum > div { padding: 16px 20px; animation: np-print .6s ease both; }
-.np-sum > div + div { border-left: 2px solid var(--ink); }
-.np-sum .who { font-family: var(--label); font-size: 16px; letter-spacing: 2px; text-transform: uppercase; color: var(--ink-3); }
-.np-sum .big { font-family: var(--head); font-weight: 900; font-size: 36px; color: var(--sc); margin: 4px 0; }
-.np-sum .d { font-size: 17px; color: var(--ink-2); }
-.np-dispatches { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0; margin-top: 16px; border-top: 4px double var(--ink); }
-.np-dispatch { padding: 14px 16px 18px; border-bottom: 1.5px solid var(--ink); animation: np-print .6s ease both; }
-.np-dispatch:nth-child(odd) { border-right: 1.5px solid var(--ink); padding-left: 0; }
-.np-dispatch .from { font-family: var(--label); font-size: 14px; letter-spacing: 2px; text-transform: uppercase; color: var(--red); }
-.np-dispatch .city { font-family: var(--head); font-weight: 900; font-size: 26px; margin: 2px 0 8px; }
-.np-dispatch .txt { font-size: 18px; line-height: 1.55; min-height: 90px; }
-.np-dispatch .np-stamp { font-size: 19px; padding: 6px 10px; border-width: 4px; margin: 14px 0 10px; letter-spacing: 1.5px; }
-.np-dispatch .meta { font-size: 16px; color: var(--ink-2); line-height: 1.5; }
-
-/* Reader's guide */
-.np-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px 26px; margin-top: 8px; }
-.np-legend-row { display: grid; grid-template-columns: 150px 1fr; gap: 16px; align-items: center; padding: 10px 0; border-bottom: 1px solid #b8ab92; }
-.np-legend-row .np-stamp { font-size: 17px; padding: 6px 8px; border-width: 4px; letter-spacing: 1px; animation: none; transform: rotate(-6deg); }
-.np-legend-row h4 { font-family: var(--head); font-weight: 900; font-size: 22px; margin: 0; }
-.np-legend-row p { font-size: 18px; margin: 2px 0 0; color: var(--ink-2); line-height: 1.5; }
-.np-letters { column-count: 1; column-gap: 30px; column-rule: 1px solid #b8ab92; margin-top: 8px; }
-.np-letter { break-inside: avoid; margin-bottom: 18px; }
-.np-letter .q { font-family: var(--head); font-weight: 900; font-size: 21px; line-height: 1.3; }
-.np-letter .a { font-size: 18px; line-height: 1.6; color: var(--ink-2); margin-top: 6px; }
-.np-letter .a::first-letter { font-weight: 700; }
-
-.np-foot { text-align: center; font-family: var(--label); font-size: 14px; letter-spacing: 1.5px; text-transform: uppercase;
-  color: var(--ink-3); border-top: 1.5px solid var(--ink); padding-top: 10px; margin-top: 18px; }
-
-
-/* ---------- Vintage keepsake modules (boxes, bars, leaders) ---------- */
-.np-seal { border: 2px solid var(--ink); border-radius: 10px; padding: 8px 6px; text-align: center; font-family: var(--label);
-  text-transform: uppercase; letter-spacing: 1.5px; font-size: 14px; line-height: 1.2; }
-.np-seal .crest { width: 38px; height: 38px; margin: 0 auto 4px; border-radius: 50%; border: 2px solid var(--ink);
-  display: grid; place-items: center; font-size: 20px; font-weight: 700; }
-.np-seal small { display: block; font-family: var(--bask); font-style: italic; text-transform: none; letter-spacing: 0; font-size: 13px; }
-.np-ear { border-radius: 10px; text-transform: none; letter-spacing: 0; font-family: var(--serif); font-size: 14px; }
-.np-ear .t { display: block; font-family: var(--display); font-size: 18px; letter-spacing: 1.5px; text-transform: uppercase;
-  border-bottom: 1.5px solid var(--ink); margin-bottom: 4px; }
-.np-sub { font-family: var(--bask); font-style: italic; font-weight: 700; font-size: clamp(20px, 2vw, 32px); text-align: center;
-  margin: 0 0 14px; padding-bottom: 12px; border-bottom: 4px double var(--ink); }
-.np-front-grid { display: grid; grid-template-columns: 1.05fr 1fr .9fr; gap: 0; }
-.np-col { padding: 0 16px; border-left: 1.5px solid var(--ink); display: flex; flex-direction: column; gap: 14px; }
-.np-col:first-child { padding-left: 0; border-left: none; } .np-col:last-child { padding-right: 0; }
-.np-kick-h { font-family: var(--bask); font-weight: 700; font-style: italic; font-size: 28px; line-height: 1; }
-.np-news p { font-size: 18px; line-height: 1.5; margin: 0 0 10px; text-align: justify; }
-.np-tagrow { display: flex; align-items: stretch; border: 2px solid var(--ink); margin-top: auto; }
-.np-tag { background: var(--ink); color: var(--paper); font-family: var(--display); letter-spacing: 1.5px; text-transform: uppercase;
-  font-size: 15px; padding: 5px 10px; }
-.np-tag-val { font-family: var(--bask); font-style: italic; font-size: 16px; padding: 5px 10px; }
-.np-photo { border: 2px solid var(--ink); padding: 8px; background: rgba(255,250,235,.3); }
-.np-photo-in { position: relative; min-height: 230px; padding: 16px; background:
-  repeating-linear-gradient(45deg, rgba(26,23,20,.05) 0 2px, transparent 2px 6px), linear-gradient(160deg, #d9c7a0, #c8b287);
-  border: 1px solid var(--ink); filter: sepia(.3); }
-.np-photo-in .np-exhibit-claim { font-size: 21px; margin: 0 0 12px; }
-.np-photo-in .np-stamp { position: absolute; right: 14px; bottom: 16px; animation-delay: 1.1s; }
-.np-photo-cap { text-align: center; padding-top: 8px; line-height: 1.3; }
-.np-photo-cap small { display: block; font-family: var(--display); letter-spacing: 1.5px; text-transform: uppercase; font-size: 14px; }
-.np-photo-cap b { display: block; font-family: var(--bask); font-size: 21px; }
-.np-photo-cap span { font-family: var(--display); letter-spacing: 2px; text-transform: uppercase; font-size: 15px; }
-.np-box { border: 2px solid var(--ink); border-radius: 12px; padding: 0 14px 12px; background: rgba(255,250,235,.22); overflow: hidden; }
-.np-box-h { background: var(--ink); color: var(--paper); font-family: var(--display); font-size: 22px; letter-spacing: 2px;
-  text-transform: uppercase; text-align: center; padding: 6px 8px; margin: 0 -14px 10px; text-shadow: none !important; }
-.np-box-dark { background: var(--ink); color: var(--paper); display: flex; align-items: center; gap: 12px; padding: 12px 16px;
-  font-family: var(--display); font-size: 20px; letter-spacing: 1.5px; text-transform: uppercase; line-height: 1.1; }
-.np-box-dark * { text-shadow: none !important; }
-.np-big-num { font-size: 64px; line-height: .9; color: #f3c969; }
-.np-langs-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
-.np-langs-list li { display: flex; align-items: center; gap: 10px; border-bottom: 1px dashed var(--ink); padding-bottom: 6px; }
-.np-langs-list li:last-child { border-bottom: none; }
-.np-langs-list .ic { width: 34px; height: 34px; flex: none; border: 2px solid var(--ink); border-radius: 50%; display: grid; place-items: center; font-size: 16px; }
-.np-langs-list b { display: block; font-size: 20px; } .np-langs-list small { font-size: 14px; color: var(--ink-3); font-style: italic; }
-.np-right-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
-.np-dots { list-style: none; padding: 0; margin: 0; }
-.np-dots li { display: flex; align-items: baseline; gap: 6px; font-size: 18px; font-weight: 600; padding: 5px 0; }
-.np-dots .lead { flex: 1; border-bottom: 2.5px dotted var(--ink); transform: translateY(-5px); }
-.np-dots b { font-size: 22px; }
-.np-steps { margin: 0; padding-left: 26px; } .np-steps li { margin-bottom: 8px; font-size: 18px; }
-.np-steps li::marker { font-family: var(--display); font-size: 20px; }
-.np-steps b { display: block; font-family: var(--bask); } .np-steps small { font-size: 16px; color: var(--ink-3); font-style: italic; }
-.np-big-h { font-family: var(--display); font-size: clamp(40px, 4.2vw, 68px); text-transform: uppercase; line-height: 1;
-  letter-spacing: .5px; margin: 20px 0 6px; padding-bottom: 6px; border-bottom: 4px double var(--ink); }
-.np-index-title { font-family: var(--bask) !important; }
-.np-cheers { margin-top: 18px; background: var(--ink); color: var(--paper); font-family: var(--bask); font-style: italic; font-weight: 700;
-  font-size: 19px; text-align: center; padding: 10px 12px; text-shadow: none !important; }
-.np-box-h, .np-tag, .np-cheers, .np-box-dark { text-shadow: none !important; }
-@media (max-width: 1250px) { .np-front-grid { grid-template-columns: 1fr 1fr; } .np-front-grid .np-col:last-child { grid-column: span 2;
-  border-left: none; padding: 14px 0 0; border-top: 1.5px solid var(--ink); } .np-right-grid { grid-template-columns: 1fr; } }
-@media (max-width: 900px) { .np-front-grid { grid-template-columns: 1fr; } .np-col { border-left: none; padding: 12px 0 0;
-  border-top: 1.5px solid var(--ink); } .np-front-grid .np-col:last-child { grid-column: auto; } }
-
-/* ---------- Every page is exactly the same size (a fixed sheet); long content scrolls inside it ---------- */
-.np-spread { height: calc(100vh - 58px) !important; min-height: 620px; max-height: 1100px; }
-.np-page { height: 100% !important; max-height: 100% !important; overflow-y: auto !important; overflow-x: hidden !important;
-  scrollbar-width: thin; scrollbar-color: #7a6a52 transparent; overscroll-behavior: contain; }
-.np-page::-webkit-scrollbar { width: 8px; } .np-page::-webkit-scrollbar-thumb { background: #7a6a52; border-radius: 8px; }
-.np-face > .np-clone, .np-under > .np-clone { height: 100% !important; overflow: hidden !important; }
-.np-left > div, .np-right > div { flex: none !important; }
-
-/* ---------- Layout fixes ---------- */
-/* Gradio columns wrap overflowing children into extra columns when height is fixed: force one straight column */
-.np-page { flex-direction: column !important; flex-wrap: nowrap !important; justify-content: flex-start !important; }
-.np-page > * { flex: 0 0 auto !important; width: 100% !important; max-width: 100% !important; }
-.np-page .np-turn { min-height: 60px !important; max-height: 72px !important; }
-/* white-on-black elements must beat Gradio's prose colour */
-.np-box-h, .np-box-dark, .np-box-dark *, .np-tag, .np-cheers, .np-ticker .lbl, .np-chip.main, .np-src-top .m,
-.np-step .n, .np-nav-active { color: #f3e9d2 !important; }
-.np-big-num { color: #f3c969 !important; }
-/* headline sizes must beat Gradio's prose h1/h2 */
-.np .np-h1 { font-family: var(--display) !important; font-size: clamp(64px, 6.6vw, 118px) !important; line-height: .92 !important;
-  font-weight: 400 !important; text-transform: uppercase; margin: 14px 0 6px !important; }
-.np .np-claim { font-size: clamp(26px, 2.6vw, 38px) !important; line-height: 1.15 !important; font-weight: 900 !important; }
-.np-mast { font-size: clamp(38px, 3.6vw, 66px) !important; }
-.np-ears { grid-template-columns: 128px 1fr 128px !important; gap: 12px !important; }
-.np-ear { font-size: 13px !important; padding: 6px 8px !important; }
-.np-ear .t { font-size: 16px !important; }
-.np-front-grid { grid-template-columns: 1.1fr 1fr !important; }
-.np-front-grid .np-col:last-child { grid-column: auto !important; border-top: none !important; border-left: 1.5px solid var(--ink) !important;
-  padding: 0 0 0 16px !important; }
-.np-news p { text-align: left !important; hyphens: none; }
-.np-under-row { display: grid; grid-template-columns: 1.4fr 1fr; gap: 14px; margin-top: 16px; padding-top: 14px; border-top: 4px double var(--ink); }
-.np-under-row .np-langs-list { grid-template-columns: 1fr 1fr; }
-.np-photo-in { min-height: 250px; }
-.np-stamp.mid { font-size: 24px; padding: 8px 14px; border-width: 5px; }
-.np-stamp.mid .ic { display: block; font-size: 30px; line-height: 1; }
-.np-photo-in .np-stamp { right: 10px; bottom: 12px; }
-.np-nav-btn { font-size: 14px !important; padding: 6px 10px !important; min-width: 0 !important; }
-.np-page textarea::placeholder { color: #6b5f4f !important; opacity: 1; }
-@media (max-width: 1100px) { .np-front-grid, .np-under-row, .np-under-row .np-langs-list { grid-template-columns: 1fr !important; }
-  .np-front-grid .np-col:last-child { border-left: none !important; padding: 14px 0 0 !important; border-top: 1.5px solid var(--ink) !important; } }
-
-/* ---------- Curved newsprint leaf (chained strips) ---------- */
-.np-strip { position: absolute; transform-style: preserve-3d; will-change: transform; }
-.np-strip > .np-face { box-shadow: none !important; }
-.np-strip > .np-face > .np-clone { border-radius: 0 !important; box-shadow: none !important; }
-.np-strip > .np-face > .np-shade { background: rgba(28,16,6,1); }
-.np-strip > .np-face.np-back > .np-shade { background: rgba(28,16,6,1); }
-
-/* ---------- The folded cover (single page on the desk) ---------- */
-#pv-spread-cover { justify-content: center !important; box-shadow: none !important; background: transparent !important; }
-#pv-spread-cover::after { display: none !important; }
-.np-coverpage { flex: 0 0 50% !important; width: 50% !important; max-width: 50% !important; border-radius: 3px 4px 4px 3px !important;
-  background-image: var(--np-noise), var(--np-fibre), var(--np-mottle), var(--np-crease), var(--np-aging),
-    linear-gradient(90deg, rgba(30,20,10,.30) 0%, rgba(60,40,20,.10) 2.5%, transparent 7%) !important;
-  background-size: 240px 240px, 420px 420px, 600px 600px, 100% 100%, 100% 100%, 100% 100% !important;
-  box-shadow: -3px 0 0 #cdbd99, 2px 2px 0 #e6d9bd, 4px 4px 0 #d6c7a5, 6px 6px 0 #c6b58f, 0 40px 90px rgba(0,0,0,.7) !important; }
-.np-coverpage::before { content: ''; position: absolute; right: 0; bottom: 0; width: 60px; height: 60px; pointer-events: none;
-  background: linear-gradient(315deg, #2a201a 0 48%, #e2d3b2 50%, #f3ead6 70%, #d9c9a6 100%);
-  box-shadow: -4px -4px 10px rgba(0,0,0,.15); animation: np-peel 3.2s cubic-bezier(.22,1,.36,1) infinite; z-index: 3; }
-.np-opening { box-shadow: none !important; }
-.np-opening::after { display: none !important; }
-.np-opening .np-left { visibility: hidden !important; }
-.np-opening .np-right { opacity: var(--np-open, 0); }
-.np-cover-h { font-family: var(--display); font-size: clamp(64px, 7.4vw, 132px); line-height: .9; text-align: center; text-transform: uppercase;
-  margin: 14px 0 4px; animation: np-drop .8s cubic-bezier(.22,1,.36,1) both .2s; }
-.np-cover-row { display: grid; grid-template-columns: 1.35fr 1fr; gap: 18px; align-items: center; margin-top: 8px; }
-.np-cover-list { list-style: none; margin: 0; padding: 0; }
-.np-cover-list li { display: flex; align-items: baseline; gap: 8px; padding: 8px 0; font-size: 19px; font-weight: 700; cursor: pointer;
-  border-bottom: 1px dashed rgba(26,23,20,.4); transition: padding .3s cubic-bezier(.22,1,.36,1), color .2s ease; }
-.np-cover-list li:last-child { border-bottom: none; }
-.np-cover-list li:hover { padding-left: 10px; color: var(--red); }
-.np-cover-list li .lead { flex: 1; border-bottom: 2.5px dotted var(--ink); transform: translateY(-5px); }
-.np-cover-list li small { font-family: var(--label); font-size: 15px; letter-spacing: 1px; }
-.np-cover-stamp { display: grid; place-items: center; text-align: center; gap: 12px; }
-.np-cover-stamp .np-stamp { font-size: 34px; animation-delay: .9s; }
-.np-cover-stamp p { font-family: var(--bask); font-style: italic; font-size: 17px; margin: 0; line-height: 1.5; }
-
-/* ---------- Side rails: tiny newspapers drifting down the desk ---------- */
-:root { --rail: clamp(150px, 13vw, 210px); }
-.np-rail { position: fixed; top: 0; bottom: 0; width: var(--rail); overflow: hidden; z-index: 0;
-  -webkit-mask-image: linear-gradient(transparent 0, #000 8%, #000 92%, transparent 100%);
-          mask-image: linear-gradient(transparent 0, #000 8%, #000 92%, transparent 100%); }
-.np-rail.left { left: 0; } .np-rail.right { right: 0; }
-.np-rail-track { padding: 0 16px; animation: np-rail-down 80s linear infinite; will-change: transform; }
-.np-rail.right .np-rail-track { animation-duration: 96s; animation-delay: -40s; }
-.np-rail:hover .np-rail-track { animation-play-state: paused; }
-@keyframes np-rail-down { from { transform: translateY(-50%); } to { transform: translateY(0); } }
-.np-mini { position: relative; margin-bottom: 30px; padding: 9px 11px 11px; color: var(--ink); border-radius: 2px;
-  background-color: var(--paper); background-image: var(--np-noise), var(--np-aging); background-size: 240px 240px, 100% 100%;
-  box-shadow: 0 1px 0 #d6c7a5, 0 2px 0 #c6b58f, 0 14px 26px rgba(0,0,0,.55); transform: rotate(var(--tilt, -2deg));
-  transition: transform .5s cubic-bezier(.22,1,.36,1); }
-.np-mini:hover { transform: rotate(0deg) scale(1.07); z-index: 2; }
-.np-mini .m { font-family: var(--gothic); font-size: 15px; text-align: center; line-height: 1.1; padding-bottom: 3px; border-bottom: 3px double var(--ink); }
-.np-mini .d { display: flex; justify-content: space-between; font-family: var(--label); font-size: 9px; letter-spacing: 1px;
-  text-transform: uppercase; border-bottom: 1px solid var(--ink); padding: 2px 0; margin-bottom: 6px; }
-.np-mini .h { font-family: var(--display); font-size: 19px; line-height: 1.05; text-transform: uppercase; }
-.np-mini .h[dir=rtl] { font-family: 'Noto Naskh Arabic', var(--display); font-weight: 700; text-transform: none; }
-.np-mini .np-stamp { font-size: 13px; padding: 3px 7px; border-width: 3px; letter-spacing: 1px; margin: 8px 0 5px; animation: none;
-  transform: rotate(-7deg); }
-.np-mini .t { font-size: 13px; line-height: 1.35; font-style: italic; color: var(--ink-2); }
-.np-mini .lines { height: 22px; margin-top: 7px; background: repeating-linear-gradient(180deg, rgba(26,23,20,.32) 0 1px, transparent 1px 4px); }
-.gradio-container { position: relative; z-index: 1; }
-@media (min-width: 1100px) {
-  .gradio-container { padding-left: calc(var(--rail) + 14px) !important; padding-right: calc(var(--rail) + 14px) !important; }
-  .np-arrow.prev { left: calc(var(--rail) - 30px); } .np-arrow.next { right: calc(var(--rail) - 30px); }
-}
-@media (max-width: 1099px) { .np-rail { display: none; } }
-@media (max-width: 900px) { .np-coverpage { flex-basis: 100% !important; width: 100% !important; max-width: 100% !important; }
-  .np-cover-row { grid-template-columns: 1fr; } }
-
-.np-photo-svg { position: relative; border: 1px solid var(--ink); line-height: 0; filter: sepia(.25) contrast(1.05); }
-.np-photo-svg svg { width: 100%; height: auto; display: block; }
-.np-photo-svg .np-stamp { position: absolute; right: 10px; bottom: 10px; line-height: 1.05; }
-.np-photo-cap b { font-size: 18px !important; }
-
-/* ---------- Fit fixes ---------- */
-.np-spread { height: calc(100vh - 96px) !important; }
-.np-cover-mast { font-size: clamp(40px, 3.9vw, 70px) !important; }
-.np-coverpage .np-cover-h { font-size: clamp(56px, 6vw, 104px); }
-.np-coverpage .np-cover-row { grid-template-columns: 1fr !important; gap: 14px; }
-.np-coverpage .np-photo-cap b { font-size: 17px !important; }
-.np-result-grid { grid-template-columns: 1fr !important; gap: 6px !important; }
-.np .np-claim { font-size: clamp(24px, 2.1vw, 32px) !important; }
-.np-stamp-wrap { min-height: 0 !important; justify-items: end; margin: -4px 8px 0 0; }
-.np-stamp.big { font-size: 28px !important; }
-.np-stamp.big .ic { font-size: 34px !important; }
-.np-go { font-size: 20px !important; }
-.np-nav-btn { font-size: 13px !important; }
-
-footer, .footer { display: none !important; }
-.np-hint { top: 16px; bottom: auto !important; font-size: 15px; padding: 8px 18px; }
-.np-hint.gone { transform: translate(-50%, -30px) !important; }
-.np-coverpage .np-photo-svg svg { height: 165px; }
-.np-coverpage .np-sub { font-size: clamp(18px, 1.6vw, 26px); }
-.np-go { white-space: nowrap !important; }
-
-/* ---------- No scrolling: pages fit their sheet ---------- */
-.np-page { overflow: hidden !important; }
-.np-page > * { zoom: var(--fit, 1); }
-.np-src-text { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-.np-tr { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.np-meter-note { display: none; }
-.np-srcs { grid-template-columns: 1fr !important; }
-.np-src { border-left: none !important; padding-left: 0 !important; border-bottom: 1px solid #b8ab92; }
-
-/* ---------- Compact pages that fit at (nearly) full size ---------- */
-.np-page { padding: 24px 32px 26px !important; }
-.np-section { font-size: clamp(34px, 3.1vw, 54px) !important; margin: 10px 0 2px !important; }
-.np-section-deck { font-size: 18px !important; margin: 0 0 8px !important; padding-bottom: 8px !important; }
-.np-step { margin: 8px 0 4px !important; font-size: 16px !important; }
-.np-step-hint { display: none; }
-.np-clip { min-height: 46px !important; font-size: 16px !important; padding: 8px 12px !important; }
-.np-go, .np-clear { min-height: 54px !important; }
-.np-turn { min-height: 46px !important; font-size: 16px !important; }
-.np-result { padding: 12px 0 12px !important; margin-top: 10px !important; }
-.np-result-grid { grid-template-columns: 1fr auto !important; gap: 14px !important; align-items: center !important; }
-.np-stamp-wrap { margin: 0 !important; }
-.np-meter-t { margin: 10px 0 6px !important; }
-.np-facts { margin-top: 8px !important; font-size: 13px !important; }
-.np-src-h { margin: 14px 0 4px !important; font-size: 18px !important; }
-.np-src { padding: 8px 0 !important; border-bottom: none !important; }
-.np-sum .big { font-size: 26px !important; } .np-sum > div { padding: 10px 14px !important; }
-.np-dispatch { padding: 10px 12px 12px !important; }
-.np-dispatch .city { font-size: 20px !important; margin: 0 0 4px !important; }
-.np-dispatch .txt { font-size: 16px !important; min-height: 0 !important; display: -webkit-box; -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical; overflow: hidden; }
-.np-dispatch .np-stamp { margin: 8px 0 6px !important; }
-.np-legend-row { padding: 6px 0 !important; grid-template-columns: 140px 1fr !important; }
-.np-legend-row h4 { font-size: 19px !important; } .np-legend-row p { font-size: 16px !important; }
-.np-letter { margin-bottom: 12px !important; }
-.np-coverpage .np-cover-h { font-size: clamp(50px, 5vw, 92px) !important; margin: 8px 0 2px !important; }
-.np-coverpage .np-photo-svg svg { height: 135px !important; }
-.np-coverpage .np-sub { margin-bottom: 10px !important; padding-bottom: 8px !important; }
-.np-cover-list li { padding: 6px 0 !important; font-size: 18px !important; }
-
-/* ---------- Side rails as a pile of old folded newspapers ---------- */
-.np-rail { overflow: visible !important; }
-.np-rail.left { left: -18px !important; } .np-rail.right { right: -18px !important; }
-.np-rail-track { padding: 0 10px !important; animation-duration: 150s !important; }
-.np-rail.right .np-rail-track { animation-duration: 175s !important; animation-delay: -70s !important; }
-.np-mini { margin-bottom: -46px !important; padding: 12px 14px 16px !important; width: calc(100% + 26px);
-  transform: translateX(var(--shift, 0)) rotate(var(--tilt, -4deg)) !important;
-  background-image: var(--np-noise),
-    linear-gradient(90deg, transparent 49%, rgba(60,40,20,.16) 50%, rgba(255,250,235,.35) 51%, transparent 53%),
-    linear-gradient(180deg, rgba(255,250,235,.25), transparent 40%, rgba(120,80,30,.18)),
-    var(--np-aging) !important;
-  background-size: 240px 240px, 100% 100%, 100% 100%, 100% 100% !important;
-  box-shadow: 0 1px 0 #cdbd99, 0 3px 0 #bfae88, 0 18px 30px rgba(0,0,0,.6), 0 2px 6px rgba(0,0,0,.35) !important;
-  filter: sepia(.12) brightness(.97); }
-.np-mini:nth-child(3n) { filter: sepia(.28) brightness(.9); }
-.np-mini:nth-child(4n+1) { filter: sepia(.18) brightness(.94); }
-.np-mini:hover { transform: translateX(var(--shift, 0)) rotate(0deg) scale(1.06) !important; z-index: 20 !important; filter: none; }
-.np-mini .lines { height: 34px !important; }
-
-/* printed-paper icons instead of emoji */
-.np-hint .hand { font-size: 22px; line-height: 1; vertical-align: -2px; font-family: 'Source Serif 4', Georgia, serif; }
-.np-clip { padding-left: 40px !important; position: relative; }
-.np-clip::before { content: ''; position: absolute; left: 12px; top: 50%; width: 18px; height: 18px; transform: translateY(-50%) rotate(-90deg);
-  background: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231a1714' stroke-width='2' stroke-linecap='round'><circle cx='6' cy='6' r='3'/><circle cx='6' cy='18' r='3'/><path d='M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12'/></svg>") no-repeat center / contain; opacity: .85; }
-.np-wait .big::before { content: '❦'; display: block; font-size: 28px; color: var(--red); margin-bottom: 2px; }
-
-/* ---------- Translation Desk ---------- */
-.np-radio, .np-radio > div { background: transparent !important; border: none !important; padding: 0 !important; }
-.np-radio .wrap { gap: 8px !important; }
-.np-radio label { font-family: var(--serif) !important; font-size: 17px !important; font-weight: 600 !important; color: var(--ink) !important;
-  background: var(--paper-3) !important; border: 2px solid var(--ink) !important; border-radius: 3px !important; padding: 7px 12px !important;
-  box-shadow: 2px 2px 0 var(--ink); transition: transform .2s cubic-bezier(.22,1,.36,1), box-shadow .2s ease; cursor: pointer; }
-.np-radio label:hover { transform: translate(-1px,-1px); box-shadow: 3px 3px 0 var(--red); }
-.np-radio label.selected, .np-radio label:has(input:checked) { background: var(--ink) !important; color: var(--paper) !important; box-shadow: 2px 2px 0 var(--red); }
-.np-radio label.selected *, .np-radio label:has(input:checked) * { color: var(--paper) !important; }
-.np-radio input[type=radio] { accent-color: var(--red); }
-.np-tr-out { font-family: var(--head); font-weight: 700; font-size: clamp(24px, 2.2vw, 34px); line-height: 1.3; margin: 10px 0 14px;
-  padding: 14px 18px; border-left: 6px solid var(--red); background: rgba(255,250,235,.35); }
-.np-tr-orig { font-size: 17px; line-height: 1.5; color: var(--ink-2); }
-
-.np-radio, .np-radio * { background-color: transparent !important; box-shadow: none; }
-.np-radio label { background-color: var(--paper-3) !important; box-shadow: 2px 2px 0 var(--ink) !important; }
-.np-radio label.selected, .np-radio label:has(input:checked) { background-color: var(--ink) !important; box-shadow: 2px 2px 0 var(--red) !important; }
-.np-radio input[type=radio] { display: none !important; }
-
-/* ---------- Opening ceremony: rolled paper + red ribbon ---------- */
-body:not(.pv-cover-shown) .np-coverpage { clip-path: inset(0 0 100% 0); }
-body:not(.pv-ready) .np-mini { opacity: 0; }
-body:not(.pv-ready) .np-hint { opacity: 0; }
-.np-intro { position: fixed; inset: 0; z-index: 90; pointer-events: none; }
-.np-intro-caption { position: absolute; left: 50%; bottom: 16%; transform: translateX(-50%); font-family: 'UnifrakturMaguntia', serif;
-  font-size: 34px; color: #f3e9d2; text-shadow: 0 2px 12px rgba(0,0,0,.6); white-space: nowrap; opacity: 0; }
-.np-roll { position: absolute; filter: drop-shadow(0 26px 30px rgba(0,0,0,.6)); transform-origin: center; }
-.np-roll-body { position: absolute; inset: 0; border-radius: 999px; overflow: hidden; display: grid; place-items: center;
-  background-image: var(--np-noise),
-    linear-gradient(180deg, #6d5d42 0%, #b9a782 10%, #ecdfc1 26%, #fbf4e1 38%, #ecdfc1 52%, #cdbb93 72%, #9b8862 88%, #5e4f37 100%);
-  background-size: 240px 240px, 100% 100%; }
-.np-roll-body span { font-family: 'UnifrakturMaguntia', serif; font-size: clamp(22px, 2.4vw, 38px); color: rgba(26,23,20,.78);
-  transform: scaleY(.82); letter-spacing: .5px; }
-.np-roll-body::after { content: ''; position: absolute; inset: 0;
-  background: repeating-linear-gradient(90deg, transparent 0 22px, rgba(60,40,20,.05) 22px 23px); }
-.np-roll-end { position: absolute; top: 0; bottom: 0; width: 34%; max-width: 70px; border-radius: 50%;
-  background: repeating-radial-gradient(circle at 50% 50%, #e9dcbf 0 3px, #b6a37c 3px 4px, #efe3c8 4px 7px);
-  box-shadow: inset 0 0 10px rgba(0,0,0,.35); }
-.np-roll-end.l { left: -6px; transform: scaleX(.32); transform-origin: left; }
-.np-roll-end.r { right: -6px; transform: scaleX(.32); transform-origin: right; }
-.np-ribbon { position: absolute; left: 50%; top: 0; bottom: 0; width: 0; }
-.np-ribbon .band { position: absolute; left: -17px; top: -4px; bottom: -4px; width: 34px; border-radius: 6px;
-  background: linear-gradient(90deg, #6f0d0d, #b71c1c 25%, #e53935 50%, #b71c1c 75%, #6f0d0d); box-shadow: 0 0 6px rgba(0,0,0,.35); }
-.np-ribbon .loop { position: absolute; top: -46px; width: 58px; height: 46px; border: 12px solid #c62828; border-radius: 50% 50% 46% 46%;
-  box-shadow: inset 0 0 0 2px rgba(0,0,0,.15), 0 4px 8px rgba(0,0,0,.3); }
-.np-ribbon .loop.l { right: 2px; transform: rotate(-35deg); transform-origin: right bottom; }
-.np-ribbon .loop.r { left: 2px; transform: rotate(35deg); transform-origin: left bottom; }
-.np-ribbon .tail { position: absolute; top: -6px; width: 22px; height: 70px;
-  background: linear-gradient(90deg, #8e1414, #d32f2f 50%, #8e1414); clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 82%, 0 100%); }
-.np-ribbon .tail.l { right: 0; transform: rotate(18deg); transform-origin: top right; }
-.np-ribbon .tail.r { left: 0; transform: rotate(-18deg); transform-origin: top left; }
-.np-ribbon .knot { position: absolute; left: -16px; top: -18px; width: 32px; height: 30px; border-radius: 9px;
-  background: radial-gradient(circle at 40% 35%, #ef5350, #b71c1c 70%); box-shadow: 0 3px 6px rgba(0,0,0,.4); }
-
-/* while papers are thrown they fly above everything and are never clipped */
-body.pv-throwing .np-rail { z-index: 95 !important; -webkit-mask-image: none !important; mask-image: none !important; overflow: visible !important; }
-body.pv-throwing .gradio-container { z-index: auto !important; }
-
-/* ---------- Plan-aligned pieces: evidence scores, stress test markers ---------- */
-.np-stamp-plain { text-align: center; font-family: var(--bask); font-style: italic; font-weight: 700; font-size: 16px; margin-top: 8px; }
-.np-stamp-wrap { display: flex !important; flex-direction: column; align-items: center; }
-.np-src { padding: 6px 0 8px !important; border-bottom: 1px dashed rgba(26,23,20,.35) !important; }
-.np-src:last-child { border-bottom: none !important; }
-.np-src-top { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
-.np-sim { margin-left: auto; font-family: var(--label); letter-spacing: 1px; }
-.np-src-text { font-size: 16px !important; line-height: 1.5 !important; -webkit-line-clamp: 2 !important; margin: 3px 0 !important; }
-.np-tr { font-size: 15px !important; -webkit-line-clamp: 1 !important; margin-top: 2px !important; padding: 2px 0 2px 10px !important; }
-.np-vs { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 15px; flex-wrap: wrap; }
-.np-vs .who { font-family: var(--label); font-size: 12px; letter-spacing: 1.2px; text-transform: uppercase; width: 76px; color: var(--ink-3); }
-.np-vs .np-stamp { margin: 0 !important; }
-.np-vs.base b { font-family: var(--bask); }
-.np-ok, .np-flip, .np-ref { font-family: var(--label); font-size: 12px; letter-spacing: 1px; text-transform: uppercase; padding: 2px 6px; border-radius: 3px; }
-.np-ok { color: #166534; border: 1.5px solid #166534; } .np-flip { color: #fff; background: #b91c1c; }
-.np-ref { color: var(--ink-3); border: 1.5px dashed var(--ink-3); }
-.np-sum .d b { font-family: var(--label); letter-spacing: 1px; }
-
-/* ---------- Folded newspaper bundle (intro) ---------- */
-.np-fold { position: absolute; filter: drop-shadow(0 26px 30px rgba(0,0,0,.6)); }
-.np-flap { position: absolute; left: 0; right: 0; height: 50%; overflow: hidden; backface-visibility: hidden;
-  background-color: var(--paper); background-image: var(--np-noise), var(--np-aging); background-size: 240px 240px, 100% 100%; }
-.np-flap.top { top: 0; transform-origin: 50% 100%; border-radius: 3px 3px 0 0;
-  box-shadow: inset 0 -14px 18px -10px rgba(60,40,20,.45); display: flex; flex-direction: column; justify-content: flex-end; padding: 0 22px 10px; }
-.np-flap.bot { bottom: 0; transform-origin: 50% 0%; border-radius: 0 0 3px 3px;
-  box-shadow: inset 0 14px 18px -10px rgba(60,40,20,.45), 0 4px 0 #d6c7a5, 0 7px 0 #c6b58f; padding: 14px 22px; }
-.np-flap .mast { font-family: 'UnifrakturMaguntia', serif; font-size: clamp(26px, 2.6vw, 44px); text-align: center; color: var(--ink); line-height: 1; }
-.np-flap .rule { border-top: 4px double var(--ink); margin-top: 6px; }
-.np-flap .lines { height: 100%; background: repeating-linear-gradient(180deg, rgba(26,23,20,.28) 0 2px, transparent 2px 9px); opacity: .7; }
-
-/* no curled page corners anywhere (they covered text) */
-.np-spread::after, .np-coverpage::before { display: none !important; content: none !important; }
-/* one-line folios */
-.np-folio span:last-child { display: none; }
-
-.np-nav { flex-wrap: nowrap !important; gap: 5px !important; }
-.np-nav-btn { padding: 6px 4px !important; font-size: 13px !important; letter-spacing: .6px !important; white-space: nowrap !important; }
-
-/* ---------- Verdict in all 4 languages ---------- */
-.np-ml-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0; border-top: 1.5px solid var(--ink); }
-.np-ml { padding: 8px 10px; border-bottom: 1px dashed rgba(26,23,20,.35); }
-.np-ml:nth-child(odd) { border-right: 1px dashed rgba(26,23,20,.35); }
-.np-ml-lang { font-family: var(--label); font-size: 13px; letter-spacing: 1.2px; text-transform: uppercase; color: var(--red); }
-.np-ml-claim { font-size: 15px; line-height: 1.4; margin: 2px 0 6px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.np-ml-stamp { font-size: 14px !important; padding: 3px 8px !important; border-width: 3px !important; letter-spacing: 1px !important; animation: none !important; transform: rotate(-4deg) !important; }
-.np-ml-sent { font-size: 13px; color: var(--ink-2); font-style: italic; margin-top: 5px; line-height: 1.35; }
-@media (max-width: 1250px) { .np-cols, .np-letters { column-count: 1; } .np-result-grid { grid-template-columns: 1fr; } }
-@media (max-width: 900px) {
-  .gradio-container { padding-left: 10px !important; padding-right: 10px !important; }
-  .np-spread { flex-direction: column !important; height: auto !important; max-height: none !important; }
-  .np-page { height: auto !important; max-height: none !important; overflow: visible !important; }
-  .np-page > * { zoom: 1 !important; }
-  .np-page { padding: 20px 18px 26px !important; border-radius: 4px !important; background-image: none !important; }
-  .np-spread::after { display: none; }
-  .np-arrow { width: 44px; padding: 10px 0; } .np-arrow .txt { display: none; }
-  .np-hint { font-size: 14px; white-space: normal; width: 86vw; text-align: center; }
-  .np-ears { grid-template-columns: 1fr; } .np-ear { display: none; }
-  .np-lead-grid, .np-result-grid, .np-index, .np-sum, .np-dispatches { grid-template-columns: 1fr; }
-  .np-cols, .np-letters { column-count: 1; }
-  .np-index-item, .np-dispatch, .np-src { border-left: none !important; padding-left: 0; border-top: 1.5px solid var(--ink); }
-  .np-sum > div + div { border-left: none; border-top: 2px solid var(--ink); }
-  .np-prob { grid-template-columns: 130px 1fr 52px; }
-}
-"""
-
-# Plain-language verdict wording (works for every age group).
 VERDICT_ICON = {"Supports": "✓", "Refutes": "✗", "Not Enough Info": "?", ABSTAIN_LABEL: "~", NO_EVIDENCE_LABEL: "∅"}
-VERDICT_WORD = {   # official labels from the project plan (printed on the stamps)
+VERDICT_WORD = {   # official labels from the project plan
     "Supports": "SUPPORTS",
     "Refutes": "REFUTES",
     "Not Enough Info": "NOT ENOUGH INFO",
     ABSTAIN_LABEL: "UNVERIFIED",
     NO_EVIDENCE_LABEL: "NO EVIDENCE",
 }
-VERDICT_PLAIN = {  # plain words printed alongside, for every reader
+VERDICT_PLAIN = {  # plain words shown alongside, for every reader
     "Supports": "Likely true",
     "Refutes": "Likely false",
     "Not Enough Info": "Not enough info",
     ABSTAIN_LABEL: "Unsure",
-    NO_EVIDENCE_LABEL: "Outside our archive",
+    NO_EVIDENCE_LABEL: "Outside evidence archive",
 }
-VERDICT_SHORT = VERDICT_WORD  # backwards-compatible alias
+VERDICT_SHORT = VERDICT_WORD
 SOURCE_NAMES = {"curated_kb": "Curated fact library", "xnli": "XNLI corpus"}
 NATIVE_NAMES = {"en": "English", "hi": "हिन्दी", "ar": "العربية", "ru": "Русский"}
+LANG_GLYPH = {"en": "Aa", "hi": "अ", "ar": "ع", "ru": "Я"}
+LANG_GRADIENT = {   # bold Bento Pop colour per language (white text stays readable on each)
+    "en": "linear-gradient(135deg,#2f45e8 0%,#5b6cff 100%)",
+    "hi": "linear-gradient(135deg,#e85400 0%,#ff7a1a 100%)",
+    "ar": "linear-gradient(135deg,#077a58 0%,#0fb37f 100%)",
+    "ru": "linear-gradient(135deg,#d8105f 0%,#ff3d8b 100%)",
+}
 _DATE_PREFIX = re.compile(r"^\s*[^—\n]{0,30}\d[^—\n]{0,30}\s+—\s+")
 
 
@@ -2136,8 +1095,8 @@ def _short(verdict: str) -> str:
 def _source_label(src: str) -> str:
     src = str(src or "")
     if src.startswith("xfact"):
-        return "News fact-check (X-FACT)"
-    return SOURCE_NAMES.get(src, "Evidence library")
+        return "X-FACT news snippet"
+    return SOURCE_NAMES.get(src, "Evidence corpus")
 
 
 def _clean_snippet(text: str) -> str:
@@ -2145,270 +1104,384 @@ def _clean_snippet(text: str) -> str:
     return _DATE_PREFIX.sub("", str(text)).strip()
 
 
-def _sure_word(conf: float, tau: float) -> str:
-    if conf < tau:
-        return "Not sure enough"
-    if conf >= 0.85:
-        return "Very sure"
-    if conf >= 0.70:
-        return "Fairly sure"
-    return "Somewhat sure"
+def _trim(text: str, n: int) -> str:
+    t = _clean_snippet(text)
+    return t if len(t) <= n else t[: n - 1].rstrip() + "…"
 
 
-def _strength(score: float) -> str:
-    word = "Strong match" if score >= 0.85 else "Good match" if score >= 0.70 else "Partial match"
-    on = max(1, min(5, round(score * 5)))
-    boxes = "".join(f"<i class='{'on' if k < on else ''}'></i>" for k in range(5))
-    return f"<span class='np-strength'>{boxes} {word}</span>"
+def _dir(lang: str) -> str:
+    return "rtl" if lang == "ar" else "ltr"
 
 
-def _stamp(verdict: str, extra_cls: str = "", with_icon: bool = False) -> str:
-    color = VERDICT_COLORS.get(verdict, "#38322c")
-    icon = f"<span class='ic'>{VERDICT_ICON.get(verdict, '')}</span>" if with_icon else f"{VERDICT_ICON.get(verdict, '')} "
-    words = html.escape(_short(verdict)).replace(" ", "<br>", 1) if with_icon else html.escape(_short(verdict))
-    return f"<span class='np-stamp {extra_cls}' style='--vc:{color};'>{icon}{words}</span>"
+# UI wording in the reader's chosen language (Hindi / Arabic / Russian). Only interface text is translated here;
+# claims, evidence and NLLB translations always stay exactly as the pipeline produced them.
+UI_TRANSLATIONS: dict[str, tuple[str, str, str]] = {
+    # navigation + theme + account
+    "Home": ("होम", "الرئيسية", "Главная"),
+    "Messages": ("संदेश", "الرسائل", "Сообщения"),
+    "4 Languages": ("4 भाषाएँ", "4 لغات", "4 языка"),
+    "Translate": ("अनुवाद", "ترجمة", "Перевод"),
+    "Dark mode": ("डार्क मोड", "الوضع الداكن", "Тёмная тема"),
+    "Light mode": ("लाइट मोड", "الوضع الفاتح", "Светлая тема"),
+    "Sign in": ("साइन इन", "تسجيل الدخول", "Войти"),
+    "Liked posts": ("पसंद की गई पोस्ट", "المنشورات المعجب بها", "Понравившиеся"),
+    "More": ("और", "المزيد", "Ещё"),
+    "Language": ("भाषा", "اللغة", "Язык"),
+    "fact-checking in 4 languages": ("4 भाषाओं में तथ्य जाँच", "تدقيق الحقائق بأربع لغات", "проверка фактов на 4 языках"),
+    # composer
+    "Is it true?": ("क्या यह सच है?", "هل هذا صحيح؟", "Это правда?"),
+    "Check any claim in English, हिन्दी, العربية or Русский. Your check appears as a new post.": (
+        "अंग्रेज़ी, हिन्दी, العربية या Русский में कोई भी दावा जाँचें। आपकी जाँच एक नई पोस्ट के रूप में दिखेगी।",
+        "تحقّق من أي ادعاء بالإنجليزية أو हिन्दी أو العربية أو Русский. سيظهر تحقّقك كمنشور جديد.",
+        "Проверьте любое утверждение на English, हिन्दी, العربية или русском. Результат появится как новый пост."),
+    "Paste a claim or a forwarded message…": ("कोई दावा या फ़ॉरवर्ड किया गया संदेश पेस्ट करें…", "الصق ادعاءً أو رسالة محوّلة…",
+                                              "Вставьте утверждение или пересланное сообщение…"),
+    "Check claim": ("दावा जाँचें", "تحقّق من الادعاء", "Проверить"),
+    # posts
+    "Fact check": ("तथ्य जाँच", "تدقيق الحقائق", "Проверка фактов"),
+    "just now": ("अभी", "الآن", "только что"),
+    "pipeline result": ("पाइपलाइन परिणाम", "نتيجة النظام", "результат системы"),
+    "Double-tap to reveal the verdict": ("फ़ैसला देखने के लिए दो बार टैप करें", "انقر مرتين لإظهار الحكم", "Нажмите дважды, чтобы увидеть вердикт"),
+    "Reveal verdict": ("फ़ैसला देखें", "إظهار الحكم", "Показать вердикт"),
+    "Our verdict:": ("हमारा फ़ैसला:", "حكمنا:", "Наш вердикт:"),
+    "How sure the model is": ("मॉडल कितना आश्वस्त है", "مدى ثقة النموذج", "Уверенность модели"),
+    "Needed for a firm verdict:": ("पक्के फ़ैसले के लिए आवश्यक:", "المطلوب لحكم مؤكد:", "Нужно для вердикта:"),
+    "Closest evidence match": ("सबसे क़रीबी प्रमाण", "أقرب دليل مطابق", "Ближайшее совпадение"),
+    "Needed to judge a claim:": ("दावा परखने के लिए आवश्यक:", "المطلوب للحكم على الادعاء:", "Нужно для оценки:"),
+    "Evidence": ("प्रमाण", "الأدلة", "Доказательства"),
+    "similarity": ("समानता", "التشابه", "сходство"),
+    "No evidence passed the relevance gate.": ("कोई प्रमाण प्रासंगिकता सीमा पार नहीं कर सका।", "لم يتجاوز أي دليل حد الصلة.",
+                                               "Ни одно доказательство не прошло порог релевантности."),
+    "X-FACT news snippet": ("X-FACT समाचार अंश", "مقتطف أخبار X-FACT", "фрагмент новостей X-FACT"),
+    "Curated fact library": ("चयनित तथ्य संग्रह", "مكتبة حقائق منتقاة", "курируемая библиотека фактов"),
+    "Evidence corpus": ("प्रमाण संग्रह", "مجموعة الأدلة", "корпус доказательств"),
+    "Evidence archive": ("प्रमाण संग्रह", "أرشيف الأدلة", "Архив доказательств"),
+    "One of the passages PolyVerity searches across languages.": (
+        "उन अंशों में से एक जिन्हें PolyVerity सभी भाषाओं में खोजता है।", "أحد المقاطع التي يبحث فيها PolyVerity عبر اللغات.",
+        "Один из фрагментов, которые PolyVerity ищет на всех языках."),
+    "You're all caught up": ("आपने सब देख लिया", "لقد شاهدت كل شيء", "Вы всё посмотрели"),
+    "You've seen all the posts from the pipeline and the evidence archive.": (
+        "आपने पाइपलाइन और प्रमाण संग्रह की सभी पोस्ट देख लीं।", "لقد شاهدت جميع منشورات النظام وأرشيف الأدلة.",
+        "Вы посмотрели все посты системы и архива доказательств."),
+    "checked by": ("जाँचा:", "تحقّق منه:", "проверил(а):"),
+    # plain verdict words
+    "Likely true": ("संभवतः सच", "على الأرجح صحيح", "Скорее правда"),
+    "Likely false": ("संभवतः झूठ", "على الأرجح خاطئ", "Скорее ложь"),
+    "Not enough info": ("पर्याप्त जानकारी नहीं", "معلومات غير كافية", "Недостаточно данных"),
+    "Unsure": ("अनिश्चित", "غير متأكد", "Не уверено"),
+    "Outside evidence archive": ("प्रमाण संग्रह से बाहर", "خارج أرشيف الأدلة", "Вне архива доказательств"),
+    "Relevance gate": ("प्रासंगिकता सीमा", "حد الصلة", "Порог релевантности"),
+    "passed": ("पार", "تم الاجتياز", "пройден"),
+    "failed": ("विफल", "لم يُجتز", "не пройден"),
+    "Temperature scaling": ("तापमान स्केलिंग", "معايرة الحرارة", "Температурная калибровка"),
+    "raw": ("कच्चा", "خام", "до"),
+    "calibrated": ("कैलिब्रेटेड", "بعد المعايرة", "после"),
+    "Live NLLB translation": ("लाइव NLLB अनुवाद", "ترجمة NLLB مباشرة", "Перевод NLLB в live-режиме"),
+    "Translation appears in live mode (NLLB-200)": ("अनुवाद लाइव मोड (NLLB-200) में दिखता है", "تظهر الترجمة في الوضع المباشر (NLLB-200)",
+                                                    "Перевод появляется в live-режиме (NLLB-200)"),
+    # messages
+    "online": ("ऑनलाइन", "متصل", "в сети"),
+    "Hi! Paste or forward any message in English, हिन्दी, العربية or Русский and I'll check it against the evidence.": (
+        "नमस्ते! अंग्रेज़ी, हिन्दी, العربية या Русский में कोई भी संदेश पेस्ट या फ़ॉरवर्ड करें, मैं उसे प्रमाणों से जाँचूँगा।",
+        "مرحبًا! الصق أو حوّل أي رسالة بالإنجليزية أو हिन्दी أو العربية أو Русский وسأتحقق منها مقابل الأدلة.",
+        "Привет! Вставьте или перешлите любое сообщение на English, हिन्दी, العربية или русском — я проверю его по доказательствам."),
+    "Message… (paste a forward)": ("संदेश… (फ़ॉरवर्ड पेस्ट करें)", "رسالة… (الصق رسالة محوّلة)", "Сообщение… (вставьте пересланное)"),
+    "Send": ("भेजें", "إرسال", "Отправить"),
+    # 4-language test
+    "Same claim, 4 languages": ("एक दावा, 4 भाषाएँ", "ادعاء واحد، 4 لغات", "Одно утверждение, 4 языка"),
+    "Type a claim in any of the 4 languages. It is translated into the other three and each version is checked separately.": (
+        "4 में से किसी भी भाषा में दावा लिखें। इसका बाकी तीन भाषाओं में अनुवाद होगा और हर संस्करण अलग से जाँचा जाएगा।",
+        "اكتب ادعاءً بأي من اللغات الأربع. ستتم ترجمته إلى اللغات الثلاث الأخرى والتحقق من كل نسخة على حدة.",
+        "Введите утверждение на любом из 4 языков. Оно будет переведено на три других, и каждая версия проверяется отдельно."),
+    "Run the 4-language test": ("4-भाषा परीक्षण चलाएँ", "تشغيل اختبار اللغات الأربع", "Запустить тест на 4 языках"),
+    "4-Language stress test": ("4-भाषा तनाव परीक्षण", "اختبار الضغط بأربع لغات", "Стресс-тест на 4 языках"),
+    "swipe →": ("स्वाइप करें →", "اسحب ←", "листайте →"),
+    "PolyVerity agree": ("PolyVerity सहमत", "اتفاق PolyVerity", "Совпадения PolyVerity"),
+    "Baseline (B1b) agree": ("बेसलाइन (B1b) सहमत", "اتفاق خط الأساس (B1b)", "Совпадения базовой модели (B1b)"),
+    "Baseline": ("बेसलाइन", "خط الأساس", "Базовая модель"),
+    "original": ("मूल", "الأصل", "оригинал"),
+    "✓ match": ("✓ मेल", "✓ مطابق", "✓ совпадает"),
+    "✗ flips": ("✗ बदला", "✗ تغيّر", "✗ меняется"),
+    "The same claim, checked separately in English, हिन्दी, العربية and Русский. A trustworthy checker gives the same verdict every time.": (
+        "वही दावा, अंग्रेज़ी, हिन्दी, العربية और Русский में अलग-अलग जाँचा गया। भरोसेमंद जाँचकर्ता हर बार एक ही फ़ैसला देता है।",
+        "الادعاء نفسه، تم التحقق منه بشكل منفصل بالإنجليزية و हिन्दी والعربية و Русский. المدقق الموثوق يعطي الحكم نفسه في كل مرة.",
+        "Одно и то же утверждение, проверенное отдельно на English, हिन्दी, العربية и русском. Надёжная проверка каждый раз даёт один и тот же вердикт."),
+    # translate
+    "NLLB-200 translation between the 4 languages.": ("4 भाषाओं के बीच NLLB-200 अनुवाद।", "ترجمة NLLB-200 بين اللغات الأربع.",
+                                                     "Перевод NLLB-200 между 4 языками."),
+    "Type or paste text…": ("टेक्स्ट लिखें या पेस्ट करें…", "اكتب أو الصق نصًا…", "Введите или вставьте текст…"),
+    "From": ("से", "من", "С"),
+    "Into": ("में", "إلى", "На"),
+    "Detect": ("पहचानें", "اكتشاف تلقائي", "Определить"),
+    "Fact-check this translation": ("इस अनुवाद की तथ्य जाँच करें", "تحقّق من هذه الترجمة", "Проверить этот перевод"),
+    # sidebar + settings
+    "Cross-lingual fact-checking": ("बहुभाषी तथ्य जाँच", "تدقيق الحقائق عبر اللغات", "Межъязыковая проверка фактов"),
+    "What the stickers mean": ("स्टिकर का अर्थ", "ماذا تعني الملصقات", "Что означают наклейки"),
+    "Settings": ("सेटिंग्स", "الإعدادات", "Настройки"),
+    "Confidence needed for a verdict": ("फ़ैसले के लिए आवश्यक विश्वास", "الثقة المطلوبة للحكم", "Уверенность для вердикта"),
+    "Below this, the verdict is UNVERIFIED instead of a guess.": ("इससे कम होने पर अनुमान के बजाय UNVERIFIED दिखता है।",
+                                                                  "دون هذا الحد يظهر الحكم UNVERIFIED بدلًا من التخمين.",
+                                                                  "Ниже этого порога вердикт — UNVERIFIED, а не догадка."),
+    "Minimum evidence relevance": ("न्यूनतम प्रमाण प्रासंगिकता", "الحد الأدنى لصلة الدليل", "Минимальная релевантность"),
+    "If no evidence is this similar, the claim is out of scope.": ("यदि कोई प्रमाण इतना समान नहीं है, तो दावा दायरे से बाहर है।",
+                                                                   "إذا لم يكن أي دليل بهذا التشابه، فالادعاء خارج النطاق.",
+                                                                   "Если ни одно доказательство не настолько похоже, утверждение вне области."),
+    # profile
+    "checks": ("जाँच", "تحقّقات", "проверок"),
+    "liked": ("पसंद", "إعجابات", "нравится"),
+    "Edit profile": ("प्रोफ़ाइल बदलें", "تعديل الملف", "Изменить профиль"),
+    "Your past searches will appear here as highlights.": ("आपकी पिछली खोजें यहाँ हाइलाइट्स के रूप में दिखेंगी।",
+                                                           "ستظهر عمليات بحثك السابقة هنا كأبرز اللقطات.",
+                                                           "Ваши прошлые проверки появятся здесь как актуальное."),
+    "♥ Liked": ("♥ पसंद", "♥ الإعجابات", "♥ Понравилось"),
+    "No liked posts yet": ("अभी कोई पसंद की गई पोस्ट नहीं", "لا توجد منشورات معجب بها بعد", "Пока нет понравившихся постов"),
+    "Tap ♥ on any post in your feed.": ("फ़ीड की किसी भी पोस्ट पर ♥ टैप करें।", "اضغط ♥ على أي منشور في موجزك.", "Нажмите ♥ на любом посте в ленте."),
+    "Your profile": ("आपकी प्रोफ़ाइल", "ملفك الشخصي", "Ваш профиль"),
+    "Sign in to like posts and keep a history of your checks.": ("पोस्ट पसंद करने और अपनी जाँचों का इतिहास रखने के लिए साइन इन करें।",
+                                                                  "سجّل الدخول للإعجاب بالمنشورات وحفظ سجل تحقّقاتك.",
+                                                                  "Войдите, чтобы ставить лайки и хранить историю проверок."),
+    # sign-in screen
+    "Fact-check anything in English, हिन्दी, العربية or Русский.": ("अंग्रेज़ी, हिन्दी, العربية या Русский में कुछ भी जाँचें।",
+                                                                    "تحقّق من أي شيء بالإنجليزية أو हिन्दी أو العربية أو Русский.",
+                                                                    "Проверяйте что угодно на English, हिन्दी, العربية или русском."),
+    "Choose a username": ("उपयोगकर्ता नाम चुनें", "اختر اسم مستخدم", "Выберите имя пользователя"),
+    "Your language": ("आपकी भाषा", "لغتك", "Ваш язык"),
+    "Continue": ("जारी रखें", "متابعة", "Продолжить"),
+    "Continue as guest": ("अतिथि के रूप में जारी रखें", "المتابعة كضيف", "Продолжить как гость"),
+    "Sign out": ("साइन आउट", "تسجيل الخروج", "Выйти"),
+    "Your profile is saved only in this browser. No password and no account server.": (
+        "आपकी प्रोफ़ाइल केवल इस ब्राउज़र में सहेजी जाती है। कोई पासवर्ड नहीं, कोई अकाउंट सर्वर नहीं।",
+        "يُحفظ ملفك الشخصي في هذا المتصفح فقط. بلا كلمة مرور ولا خادم حسابات.",
+        "Профиль хранится только в этом браузере. Без пароля и без сервера аккаунтов."),
+    "Sign in to like posts and keep them on your profile.": ("पोस्ट पसंद करने और उन्हें अपनी प्रोफ़ाइल पर रखने के लिए साइन इन करें।",
+                                                             "سجّل الدخول للإعجاب بالمنشورات وحفظها في ملفك.",
+                                                             "Войдите, чтобы ставить лайки и сохранять посты в профиле."),
+    # toasts
+    "Saved to your liked posts": ("आपकी पसंद में सहेजा गया", "حُفظ في إعجاباتك", "Сохранено в понравившихся"),
+    "Copied — paste it anywhere": ("कॉपी हो गया — कहीं भी पेस्ट करें", "تم النسخ — الصقه في أي مكان", "Скопировано — вставьте куда угодно"),
+    "Signed out": ("साइन आउट हो गया", "تم تسجيل الخروج", "Вы вышли"),
+    "Welcome,": ("स्वागत है,", "مرحبًا بك،", "Добро пожаловать,"),
+    # stories
+    "Claim": ("दावा", "الادعاء", "Утверждение"),
+    "Tap to see the verdict →": ("फ़ैसला देखने के लिए टैप करें →", "اضغط لرؤية الحكم ←", "Нажмите, чтобы увидеть вердикт →"),
+    "Our verdict": ("हमारा फ़ैसला", "حكمنا", "Наш вердикт"),
+    "sure": ("निश्चित", "متأكد", "уверенности"),
+    "The evidence": ("प्रमाण", "الأدلة", "Доказательства"),
+    "Checked in all 4 languages": ("सभी 4 भाषाओं में जाँचा गया", "تم التحقق بجميع اللغات الأربع", "Проверено на всех 4 языках"),
+    "consistent ✓": ("सुसंगत ✓", "متسق ✓", "согласовано ✓"),
+    "not consistent": ("असंगत", "غير متسق", "не согласовано"),
+}
+
+
+def _i18n_map() -> dict[str, dict[str, str]]:
+    """English UI text -> {hi, ar, ru}. Verdict sentences come from the hand-written MULTI_SENTENCES."""
+    out = {en: dict(zip(("hi", "ar", "ru"), tr)) for en, tr in UI_TRANSLATIONS.items()}
+    for per_lang in MULTI_SENTENCES.values():
+        out[per_lang["en"]] = {k: v for k, v in per_lang.items() if k != "en"}
+    g = f"{MIN_EVIDENCE_SIMILARITY:.2f}"
+    out[_gate_sentence(MIN_EVIDENCE_SIMILARITY)] = {
+        "hi": f"कोई भी प्रमाण {g} प्रासंगिकता सीमा पार नहीं कर सका — अनुमान लगाने से इनकार।",
+        "ar": f"لم يتجاوز أي دليل حد الصلة {g} — نرفض التخمين.",
+        "ru": f"Ни одно доказательство не прошло порог релевантности {g} — мы не гадаем.",
+    }
+    return out
+
+
+def _shown_verdict(res: dict[str, Any]) -> str:
+    """The verdict to display. An out-of-scope claim is ALWAYS 'no evidence' (never its raw model label)."""
+    return NO_EVIDENCE_LABEL if res.get("no_relevant_evidence") else res["verdict"]
+
+
+def _gate_sentence(gate: float) -> str:
+    return f"No evidence passed the {gate:.2f} relevance gate — refusing to guess."
 
 
 def _plain_sentence(res: dict[str, Any]) -> str:
-    verdict = res["verdict"]
+    """English verdict sentence (hand-written MULTI_SENTENCES; the page shows the reader's language)."""
     if res.get("no_relevant_evidence"):
-        return "Our reporters couldn't find anything close enough to this claim, so we won't guess."
-    if verdict == "Supports":
-        return "The best evidence we found backs this claim up."
-    if verdict == "Refutes":
-        return "The best evidence we found says this claim is wrong."
-    if verdict == "Not Enough Info":
-        return "We found related evidence, but it doesn't clearly confirm or deny the claim."
-    lean = VERDICT_PLAIN.get(res.get("raw_pred_label", ""), res.get("raw_pred_label", ""))
-    return (f"It leans towards <b>{html.escape(lean.lower())}</b>, but we're only {res['confidence']:.0%} sure — "
-            f"not enough to print a firm answer.")
+        return _gate_sentence(float(res.get("min_evidence_score", MIN_EVIDENCE_SIMILARITY)))
+    return MULTI_SENTENCES.get(res["verdict"], {}).get("en", "")
 
 
-EMPTY_STATE_HTML = (
-    "<div class='np'><div class='np-wait'><div class='big'>The desk is waiting for your claim</div>"
-    "<p>Type one above and press <b>Check this claim</b> — or pick one of today's rumours.</p></div></div>"
-)
+def _quoted(text: str, lang: str) -> str:
+    """Quotation marks that suit the script: «…» for Arabic, “…” otherwise."""
+    return f"«{text}»" if lang == "ar" else f"“{text}”"
 
 
-def _render_verdict_html(res: dict[str, Any]) -> str:
-    verdict = res["verdict"]
-    color = VERDICT_COLORS.get(verdict, "#38322c")
-    lang = res["detected_lang"]
-    dir_attr = "rtl" if lang == "ar" else "ltr"
-    lang_name = LANG_NAMES.get(lang, lang)
-    lat_ms = float(res.get("latency_ms", 0.0))
-
-    facts = [f"Language: <b>{html.escape(lang_name)}</b>"]
-    if res.get("no_relevant_evidence"):
-        best_sc = float(res.get("best_evidence_score", 0.0))
-        min_ev = float(res.get("min_evidence_score", MIN_EVIDENCE_SIMILARITY))
-        meter = (
-            f"<div class='np-meter-t'><span>Closest match in our archive</span><b>{best_sc:.0%}</b></div>"
-            f"<div class='np-meter'><div class='fill' style='width:{best_sc * 100:.1f}%;'></div>"
-            f"<div class='tick' style='left:calc({min_ev * 100:.1f}% - 2px);'></div></div>"
-            f"<div class='np-meter-note'>The black line marks the {min_ev:.0%} match we need before we'll judge a claim.</div>"
-        )
-        scores = ""
-    else:
-        conf, tau = float(res["confidence"]), float(res["threshold"])
-        meter = (
-            f"<div class='np-meter-t'><span>How sure are we? {_sure_word(conf, tau)}</span><b>{conf:.0%}</b></div>"
-            f"<div class='np-meter'><div class='fill' style='width:{conf * 100:.1f}%;'></div>"
-            f"<div class='tick' style='left:calc({tau * 100:.1f}% - 2px);'></div></div>"
-            f"<div class='np-meter-note'>The black line marks the {tau:.0%} certainty we need before printing a firm answer.</div>"
-        )
-        ev0 = res["evidences"][0] if res.get("evidences") else None
-        if ev0:
-            facts.append(f"Main evidence in <b>{html.escape(LANG_NAMES.get(ev0['lang'], ev0['lang']))}</b>")
-        rows = "".join(
-            f"<div class='np-prob'><span>{VERDICT_ICON.get(k, '')} {html.escape(VERDICT_WORD.get(k, k).capitalize())}</span>"
-            f"<span class='bar'><i style='width:{v * 100:.1f}%;background:{VERDICT_COLORS.get(k, '#555')};'></i></span>"
-            f"<b>{v:.0%}</b></div>"
-            for k, v in res["probabilities"].items()
-        )
-        scores = f"<details class='np-more'><summary>See the full breakdown</summary>{rows}</details>"
-    if lat_ms > 0:
-        facts.append(f"Checked in <b>{lat_ms:.0f} ms</b>")
-    facts.append(f"Model <b>{html.escape(str(res.get('verifier_version', 'v1')).upper())}</b>")
-
-    local_note = ""
-    expl = str(res.get("explanation", ""))
-    if lang != "en" and "[EN]" in expl:
-        local_txt = expl.split("[EN]")[0].strip()
-        if local_txt:
-            local_note = (f"<details class='np-more'><summary>Explanation in {html.escape(lang_name)}</summary>"
-                          f"<div dir='{dir_attr}' class='np-tr'>{html.escape(local_txt)}</div></details>")
-
-    return (
-        f"<div class='np'><article class='np-result' style='--vc:{color};' role='status' aria-live='polite'>"
-        f"<div class='np-kicker'>Fact check · Detected language: {html.escape(lang_name)}</div>"
-        f"<div class='np-result-grid'><div>"
-        f"<h2 dir='{dir_attr}' class='np-claim'>“{html.escape(res['claim'])}”</h2>"
-        f"<p class='np-verdict-line'><b>Our verdict: {html.escape(VERDICT_PLAIN.get(verdict, verdict))}.</b> {_plain_sentence(res)}</p>"
-        f"</div><div class='np-stamp-wrap'>{_stamp(verdict, 'mid', with_icon=True)}"
-        f"<div class='np-stamp-plain'>{html.escape(VERDICT_PLAIN.get(verdict, ''))}</div></div></div>"
-        f"{meter}{scores}{local_note}</article></div>"
-    )
+_PLACEHOLDER_TR = re.compile(r"^\s*\[(?:Translated|अनुवादित|مترجم|Перевод|Stub[^\]]*)\]")
 
 
-def _render_evidence_html(
-    evidences: list[dict[str, Any]],
-    best_score: float | None = None,
-    min_score: float = MIN_EVIDENCE_SIMILARITY,
-    source_map: dict[str, str] | None = None,
-    user_lang: str = "en",
-) -> str:
-    """Top-3 cross-lingual evidence snippets with language tags and similarity scores (as specified in the plan)."""
-    if not evidences:
-        return ""
-    source_map = source_map or {}
-    cards = []
-    for idx, ev in enumerate(evidences[:3], start=1):
-        dir_ev = "rtl" if ev["lang"] == "ar" else "ltr"
-        text = _clean_snippet(ev["text"])
+def _real_translation(text: str | None) -> str | None:
+    """Drop demo-mode placeholder translations ('[Translated] …'); real NLLB output passes through."""
+    if not text or _PLACEHOLDER_TR.match(str(text)):
+        return None
+    return str(text)
+
+
+def _signals(res: dict[str, Any]) -> str:
+    """Two PolyVerity signals: the relevance gate result and temperature scaling (raw -> calibrated, T)."""
+    best = float(res.get("best_evidence_score", 0.0))
+    gate = float(res.get("min_evidence_score", MIN_EVIDENCE_SIMILARITY))
+    passed = (not res.get("no_relevant_evidence")) and best >= gate
+    chips = [f"<span class='ig-sig {'ok' if passed else 'bad'}'><span>Relevance gate</span> {best:.2f} "
+             f"{'≥' if passed else '<'} {gate:.2f} · <span>{'passed' if passed else 'failed'}</span></span>"]
+    raw, temp = res.get("raw_probabilities"), res.get("temperature")
+    if raw and temp and not res.get("no_relevant_evidence"):
+        raw_top = max(float(v) for v in raw.values())
+        chips.append(f"<span class='ig-sig'><span>Temperature scaling</span> <span>raw</span> {raw_top:.0%} → "
+                     f"<span>calibrated</span> {float(res['confidence']):.0%} · T = {float(temp):.2f}</span>")
+    return f"<div class='ig-sigs'>{''.join(chips)}</div>"
+
+
+_ICONS = {
+    "home": "<path d='M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3z'/>",
+    "chat": "<path d='M21 12a8.5 8.5 0 0 1-12.3 7.6L3 21l1.5-5.4A8.5 8.5 0 1 1 21 12z'/>",
+    "globe": "<circle cx='12' cy='12' r='9'/><path d='M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z'/>",
+    "translate": "<path d='M4 5h9M8.5 3v2c0 4-2.5 7.5-5 9M6 9c1.5 2.5 3.8 4.3 6 5'/><path d='M13 21l4-10 4 10M14.6 17h4.8'/>",
+    "heart": "<path d='M12 20.5s-7.5-4.6-9.2-9.3C1.6 7.7 4 4.5 7.3 4.5c2 0 3.6 1.1 4.7 2.8 1.1-1.7 2.7-2.8 4.7-2.8 3.3 0 5.7 3.2 4.5 6.7-1.7 4.7-9.2 9.3-9.2 9.3z'/>",
+    "comment": "<path d='M21 11.5a8.5 8.5 0 0 1-12.6 7.4L3 20.5l1.6-5A8.5 8.5 0 1 1 21 11.5z'/>",
+    "share": "<path d='M22 3 11 14M22 3l-7 18-4-7-7-4z'/>",
+    "save": "<path d='M6 3h12v18l-6-4.5L6 21z'/>",
+    "eye": "<path d='M1.5 12S5.5 5 12 5s10.5 7 10.5 7-4 7-10.5 7S1.5 12 1.5 12z'/><circle cx='12' cy='12' r='3'/>",
+    "plus": "<path d='M12 5v14M5 12h14'/>",
+    "check": "<path d='m5 12.5 4.5 4.5L19 7'/>",
+    "moon": "<path d='M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z'/>",
+    "search": "<circle cx='11' cy='11' r='7'/><path d='m20.5 20.5-4.5-4.5'/>",
+    "menu": "<path d='M4 6h16M4 12h16M4 18h16'/>",
+    "logout": "<path d='M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10'/>",
+}
+
+
+def _icon(name: str, cls: str = "") -> str:
+    return (f"<svg class='ig-ic {cls}' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.9' "
+            f"stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>{_ICONS[name]}</svg>")
+
+
+def _verified() -> str:
+    return ("<svg class='ig-verified' viewBox='0 0 24 24' aria-label='verified'><path fill='#3897f0' d='M12 1.5l2.6 2 3.2-.4 1 3.1 2.8 1.6-1 3.1"
+            " 1 3.1-2.8 1.6-1 3.1-3.2-.4-2.6 2-2.6-2-3.2.4-1-3.1-2.8-1.6 1-3.1-1-3.1 2.8-1.6 1-3.1 3.2.4z'/>"
+            "<path d='m8 12.3 2.7 2.7L16.2 9.4' stroke='#fff' stroke-width='2.2' fill='none' stroke-linecap='round'/></svg>")
+
+
+def _sticker(verdict: str, cls: str = "") -> str:
+    color = VERDICT_COLORS.get(verdict, "#475569")
+    return (f"<span class='ig-sticker {cls}' style='--vc:{color}'><span class='i'>{VERDICT_ICON.get(verdict, '')}</span>"
+            f"<span class='w'>{html.escape(_short(verdict))}</span><span class='p'>{html.escape(VERDICT_PLAIN.get(verdict, ''))}</span></span>")
+
+
+def _avatar(lang: str, size: str = "") -> str:
+    return (f"<span class='ig-av {size}'><span class='ring'></span>"
+            f"<span class='face' style='background:{LANG_GRADIENT.get(lang, LANG_GRADIENT['en'])}'>{LANG_GLYPH.get(lang, '?')}</span></span>")
+
+
+def _evidence_items(res: dict[str, Any], source_map: dict[str, str], limit: int = 3) -> str:
+    user_lang = res.get("detected_lang", "en")
+    out = []
+    for i, ev in enumerate((res.get("evidences") or [])[:limit], start=1):
+        text = _clean_snippet(ev.get("text", ""))
         loc = _clean_snippet(ev.get("localized_text", ""))
-        show_tr = idx == 1 and bool(loc) and normalize_text(loc) != normalize_text(text)
-        tr_dir = "rtl" if user_lang == "ar" else "ltr"
-        tr_html = (f"<div dir='{tr_dir}' class='np-tr'><b>{html.escape(LANG_NAMES.get(user_lang, user_lang))}:</b> "
-                   f"{html.escape(loc)}</div>") if show_tr else ""
-        score = max(0.0, min(float(ev["score"]), 1.0))
-        main_tag = "<span class='m'>★ Main</span>" if idx == 1 else ""
-        cards.append(
-            f"<div class='np-src{' main' if idx == 1 else ''}' style='animation-delay:{idx * 0.12:.2f}s'>"
-            f"<div class='np-src-top'>{main_tag}<b>{idx}</b> · {html.escape(ev['lang'].upper())} "
-            f"{html.escape(NATIVE_NAMES.get(ev['lang'], ev['lang']))} · "
-            f"{html.escape(_source_label(source_map.get(str(ev.get('doc_id')), '')))}"
-            f"<span class='np-sim'>similarity <b>{score:.2f}</b></span></div>"
-            f"<div dir='{dir_ev}' class='np-src-text'>{html.escape(text)}</div>{tr_html}</div>"
+        tr = (f"<div class='ig-ev-tr' dir='{_dir(user_lang)}'>{html.escape(loc)}</div>"
+              if loc and normalize_text(loc) != normalize_text(text) else "")
+        out.append(
+            f"<div class='ig-ev'><div class='ig-ev-h'><b>{ev['lang'].upper()}</b> · "
+            f"<span>{html.escape(_source_label(source_map.get(str(ev.get('doc_id')), '')))}</span>"
+            f"<span class='sim'><span>similarity</span> {max(0.0, min(float(ev.get('score', 0)), 1.0)):.2f}</span></div>"
+            f"<div class='ig-ev-t' dir='{_dir(ev['lang'])}'>{html.escape(text)}</div>{tr}</div>"
         )
-    return (
-        f"<div class='np'><div class='np-src-h'>Top evidence ({len(cards)})</div>"
-        f"<div class='np-srcs'>{''.join(cards)}</div></div>"
-    )
+    return "".join(out)
 
 
-def _render_multilang_html(res: dict[str, Any], translations: dict[str, str]) -> str:
-    """The verdict shown in English, Hindi, Arabic and Russian side by side (hand-written verdict words)."""
-    verdict = res["verdict"]
-    color = VERDICT_COLORS.get(verdict, "#38322c")
-    src = res["detected_lang"]
-    show_conf = not res.get("no_relevant_evidence")
-    cards = []
+def _multi_row(verdict: str, src: str, translations: dict[str, str] | None = None) -> str:
+    """The verdict in all 4 languages (hand-written words from MULTI_VERDICT_WORDS; claim translations when available)."""
+    color = VERDICT_COLORS.get(verdict, "#475569")
+    chips = []
     for lang in LANGS:
-        d = "rtl" if lang == "ar" else "ltr"
         word = MULTI_VERDICT_WORDS.get(verdict, {}).get(lang, _short(verdict))
-        sentence = MULTI_SENTENCES.get(verdict, {}).get(lang, "")
-        conf = f" · {CONFIDENCE_WORD[lang]}: {float(res['confidence']):.0%}" if show_conf else ""
         tag = f" · {ORIGINAL_WORD[lang]}" if lang == src else ""
-        cards.append(
-            f"<div class='np-ml' dir='{d}'><div class='np-ml-lang'>{html.escape(NATIVE_NAMES.get(lang, lang))}{html.escape(tag)}</div>"
-            f"<div class='np-ml-claim'>“{html.escape(translations.get(lang, ''))}”</div>"
-            f"<span class='np-stamp np-ml-stamp' style='--vc:{color};'>{VERDICT_ICON.get(verdict, '')} {html.escape(word)}</span>"
-            f"<div class='np-ml-sent'>{html.escape(sentence)}{html.escape(conf)}</div></div>"
-        )
-    return (f"<div class='np'><div class='np-src-h'>Verdict in all 4 languages</div>"
-            f"<div class='np-ml-grid'>{''.join(cards)}</div></div>")
+        tr = translations.get(lang) if translations else None
+        if lang != src:
+            tr = _real_translation(tr)
+        claim = (f"<div class='c' dir='{_dir(lang)}'>{html.escape(_trim(tr, 90))}</div>" if tr else
+                 (f"<div class='c na'>Live NLLB translation</div>" if translations else ""))
+        chips.append(f"<div class='ig-ml' dir='{_dir(lang)}' style='--vc:{color}'><div class='l'>{html.escape(NATIVE_NAMES[lang])}{html.escape(tag)}</div>"
+                     f"{claim}<div class='w'>{VERDICT_ICON.get(verdict, '')} {html.escape(word)}</div></div>")
+    return f"<div class='ig-ml-row'>{''.join(chips)}</div>"
 
 
-def _render_stress_html(out: dict[str, Any]) -> str:
-    """4-language adversarial stress test: PolyVerity vs the BM25 baseline, with match / flip markers per language."""
-    rows = out["rows"]
-
-    def agree(labels: list[str]) -> int:
-        return max(labels.count(x) for x in set(labels)) if labels else 0
-
-    ours_labels = [r["ours_verdict"] if r["ours_verdict"] == NO_EVIDENCE_LABEL else r["ours_raw_label"] for r in rows]
-    base_labels = [r["b1b_verdict"] for r in rows]
-    n_ours, n_base, n = agree(ours_labels), agree(base_labels), len(rows)
-
-    def summary(who: str, k: int, desc: str) -> str:
-        ok = k == n
-        col = "#166534" if ok else "#b91c1c"
-        word = "CONSISTENT" if ok else "INCONSISTENT"
-        return (f"<div style='--sc:{col};'><div class='who'>{html.escape(who)}</div>"
-                f"<div class='big'>{'✓' if ok else '✗'} {k} of {n} agree</div><div class='d'><b>{word}</b> · {html.escape(desc)}</div></div>")
-
-    head = (f"<div class='np-sum'>{summary('PolyVerity', n_ours, 'BGE-M3 + mDeBERTa')}"
-            f"{summary('Baseline (B1b)', n_base, 'BM25 + TF-IDF')}</div>")
-
-    def mark(label: str, ref: str) -> str:
-        return "<span class='np-ok'>✓ match</span>" if label == ref else "<span class='np-flip'>✗ flips</span>"
-
-    cards = []
-    for i, (r, lab, base) in enumerate(zip(rows, ours_labels, base_labels)):
-        shown = r["ours_verdict"]
-        d = "rtl" if r["lang"] == "ar" else "ltr"
-        ref_i = next((k for k, row in enumerate(rows) if row.get("is_source")), 0)
-        ref_o, ref_b = ours_labels[ref_i], base_labels[ref_i]
-        o_mark = "<span class='np-ref'>original</span>" if i == ref_i else mark(lab, ref_o)
-        b_mark = "<span class='np-ref'>original</span>" if i == ref_i else mark(base, ref_b)
-        cards.append(
-            f"<div class='np-dispatch' style='animation-delay:{i * 0.12:.2f}s'>"
-            f"<div class='city'>{html.escape(NATIVE_NAMES.get(r['lang'], r['language_name']))}</div>"
-            f"<div dir='{d}' class='txt'>{html.escape(r['translated_claim'])}</div>"
-            f"<div class='np-vs'><span class='who'>PolyVerity</span>{_stamp(shown)}{o_mark}</div>"
-            f"<div class='np-vs base'><span class='who'>Baseline</span>"
-            f"<b>{html.escape(VERDICT_PLAIN.get(base, base))}</b>{b_mark}</div></div>"
-        )
-    return f"<div class='np'>{head}<div class='np-dispatches'>{''.join(cards)}</div></div>"
+def _meter(res: dict[str, Any]) -> str:
+    if res.get("no_relevant_evidence"):
+        best = float(res.get("best_evidence_score", 0.0))
+        gate = float(res.get("min_evidence_score", MIN_EVIDENCE_SIMILARITY))
+        return (f"<div class='ig-meter'><div class='t'><span>Closest evidence match</span><b>{best:.0%}</b></div>"
+                f"<div class='bar'><i style='width:{best * 100:.0f}%'></i><u style='left:{gate * 100:.0f}%'></u></div>"
+                f"<div class='n'><span>Needed to judge a claim:</span> <b>{gate:.0%}</b></div></div>")
+    conf, tau = float(res["confidence"]), float(res["threshold"])
+    color = VERDICT_COLORS.get(_shown_verdict(res), "#475569")
+    return (f"<div class='ig-meter' style='--vc:{color}'><div class='t'><span>How sure the model is</span><b>{conf:.0%}</b></div>"
+            f"<div class='bar'><i style='width:{conf * 100:.0f}%'></i><u style='left:{tau * 100:.0f}%'></u></div>"
+            f"<div class='n'><span>Needed for a firm verdict:</span> <b>{tau:.0%}</b></div></div>")
 
 
-def _render_translation_html(res: dict[str, Any]) -> str:
-    src, tgt = res["src_lang"], res["tgt_lang"]
-    d_out = "rtl" if tgt == "ar" else "ltr"
-    d_in = "rtl" if src == "ar" else "ltr"
+def _post_html(res: dict[str, Any], source_map: dict[str, str], *, kind: str, translations: dict[str, str] | None = None,
+               revealed: bool = False, pid: str = "") -> str:
+    """One feed post for a fact-check result. kind: 'mine' (just checked) or 'cache' (pipeline demo cache)."""
+    lang = res.get("detected_lang", "en")
+    verdict = _shown_verdict(res)
+    when = "just now" if kind == "mine" else "pipeline result"
+    pid = f"{'m' if kind == 'mine' else 'c'}-{hashlib.md5(str(res['claim']).encode('utf-8')).hexdigest()[:10]}"
+    ev_html = _evidence_items(res, source_map)
+    n_ev = len((res.get("evidences") or [])[:3])
+    comments = (f"<details class='ig-comments'><summary><span>Evidence</span> ({n_ev})</summary>"
+                f"{ev_html}</details>") if n_ev else "<div class='ig-comments none'>No evidence passed the relevance gate.</div>"
+    share_txt = f"{res['claim']} — PolyVerity: {_short(verdict)} ({VERDICT_PLAIN.get(verdict, '')})"
     return (
-        "<div class='np'><article class='np-result np-tr-result'>"
-        f"<div class='np-kicker'>Translation · {html.escape(LANG_NAMES.get(src, src))} → {html.escape(LANG_NAMES.get(tgt, tgt))}</div>"
-        f"<div dir='{d_out}' class='np-tr-out'>{html.escape(res['translation'])}</div>"
-        f"<div class='np-tr-orig'><b>Original ({html.escape(NATIVE_NAMES.get(src, src))}):</b> "
-        f"<span dir='{d_in}'>{html.escape(res['source_text'])}</span></div>"
-        f"<div class='np-facts'>Translated by <b>{html.escape(res.get('engine', 'NLLB-200'))}</b>"
-        f" &nbsp;·&nbsp; <b>{float(res.get('latency_ms', 0)):.0f} ms</b></div>"
-        "</article></div>"
+        f"<article class='ig-post{' fresh' if kind == 'mine' else ''}{' revealed' if revealed else ''}' data-pid='{html.escape(pid)}' "
+        f"data-claim='{html.escape(str(res['claim']))}' data-verdict='{html.escape(_short(verdict))}' "
+        f"data-color='{VERDICT_COLORS.get(verdict, '#475569')}' data-lang='{html.escape(lang)}'>"
+        f"<header class='ig-post-h'>{_avatar(lang)}<div><div class='u'>polyverity {_verified()}</div>"
+        f"<div class='s'><span>Fact check</span> · {html.escape(NATIVE_NAMES.get(lang, lang))} · <span>{when}</span></div></div></header>"
+        f"<div class='ig-media' style='background:{LANG_GRADIENT.get(lang, LANG_GRADIENT['en'])}' title='Double-tap to reveal the verdict'>"
+        f"<div class='q' dir='{_dir(lang)}'>{html.escape(_quoted(_trim(res['claim'], 220), lang))}</div>"
+        f"<div class='hint'>{_icon('eye')}<span>Double-tap to reveal the verdict</span></div>"
+        f"<div class='burst'>{_sticker(verdict, 'big')}</div></div>"
+        f"<div class='ig-actions'><button class='ig-act like' aria-label='Like'>{_icon('heart')}</button>"
+        f"<button class='ig-act comment' aria-label='Evidence'>{_icon('comment')}</button>"
+        f"<button class='ig-act share' aria-label='Copy' data-share='{html.escape(share_txt)}'>{_icon('share')}</button>"
+        f"<button class='ig-reveal'>{_icon('eye')}<span>Reveal verdict</span></button>"
+        f"<button class='ig-act save' aria-label='Save'>{_icon('save')}</button></div>"
+        f"<div class='ig-after'>"
+        f"<div class='ig-cap'><b>polyverity</b> <span>Our verdict:</span> <b style='color:{VERDICT_COLORS.get(verdict, '#475569')}'>"
+        f"{html.escape(VERDICT_PLAIN.get(verdict, verdict))}</b> · <span>{html.escape(_plain_sentence(res))}</span>"
+        f" <span class='tag'>#{html.escape(_short(verdict).replace(' ', ''))}</span> <span class='tag'>#{html.escape(LANG_NAMES.get(lang, lang))}</span></div>"
+        f"{_meter(res)}{_signals(res)}{_multi_row(verdict, lang, translations)}{comments}</div>"
+        f"</article>"
     )
 
 
-TRANSLATE_EMPTY_HTML = (
-    "<div class='np'><div class='np-wait'><div class='big'>Nothing to translate yet</div>"
-    "<p>Type on the left, pick a language, press <b>Translate</b>.</p></div></div>"
-)
-
-
-def _today() -> str:
-    import datetime as _dt
-
-    d = _dt.date.today()
-    return f"{d.strftime('%A')}, {d.strftime('%B')} {d.day}, {d.year}"
-
-
-def _folio(page_no: int, section: str) -> str:
-    return (f"<div class='np'><div class='np-folio'><span class='g'>The PolyVerity Times</span>"
-            f"<span>Page {page_no} · {html.escape(section)}</span><span>{_today()}</span></div></div>")
-
-
-def _cover_html() -> str:
-    """The folded front cover: name, headline, a photo, and what's inside. Nothing else."""
-    inside = (("check", "Live Fact-Check", "P. 2"), ("world", "4-Language Stress Test", "P. 4"),
-              ("translate", "The Translation Desk", "P. 6"), ("guide", "Reader's Guide", "P. 8"))
-    items = "".join(
-        f"<li data-pv-go='{pid}' role='link' tabindex='0'><span>{t}</span><i class='lead'></i><small>{pg}</small></li>"
-        for pid, t, pg in inside
-    )
+def _kb_post_html(p: dict[str, Any]) -> str:
+    """A passage from the curated evidence KB, shown as a post (real corpus text, no verdict attached)."""
+    lang = str(p.get("lang", "en"))
+    topic = str(p.get("topic", "")).replace("_", " ").strip().title()
+    text = _clean_snippet(p.get("text", ""))
     return (
-        "<div class='np'>"
-        "<div class='np-mast np-cover-mast'>The PolyVerity Times</div>"
-        f"<div class='np-dateline'><span>{_today()}</span><span>EN · हिन्दी · العربية · RU</span></div>"
-        "<div class='np-cover-h'>Is it true?</div>"
-        "<div class='np-sub'>Check any claim, in 4 languages</div>"
-        "<div class='np-cover-row'>"
-        f"<div><div class='np-box'><div class='np-box-h'>Inside</div><ol class='np-cover-list'>{items}</ol></div></div>"
-        "</div></div>"
+        f"<article class='ig-post kb' data-pid='k-{html.escape(str(p.get('kb_id', topic)))}' data-claim='{html.escape(topic)}' "
+        f"data-verdict='ARCHIVE' data-color='#8e8e8e' data-lang='{html.escape(lang)}'>"
+        f"<header class='ig-post-h'>{_avatar(lang)}<div><div class='u'>polyverity.archive</div>"
+        f"<div class='s'><span>Evidence archive</span> · {html.escape(NATIVE_NAMES.get(lang, lang))}</div></div></header>"
+        f"<div class='ig-kbm' style='background:{LANG_GRADIENT.get(lang, LANG_GRADIENT['en'])}'>"
+        f"<span class='gl'>{LANG_GLYPH.get(lang, '')}</span><div class='kt'>{html.escape(topic)}</div>"
+        f"<div class='kx' dir='{_dir(lang)}'>{html.escape(_trim(text, 160))}</div></div>"
+        f"<div class='ig-actions'><button class='ig-act like' aria-label='Like'>{_icon('heart')}</button>"
+        f"<button class='ig-act share' aria-label='Copy' data-share='{html.escape(text)}'>{_icon('share')}</button>"
+        f"<button class='ig-act save' aria-label='Save'>{_icon('save')}</button></div>"
+        f"<div class='ig-cap'><b>polyverity.archive</b> <span>One of the passages PolyVerity searches across languages.</span> "
+        f"<span class='tag'>#{html.escape(LANG_NAMES.get(lang, lang))}</span></div>"
+        f"<div class='ig-kb' dir='{_dir(lang)}'><div class='x'>{html.escape(text)}</div></div></article>"
     )
 
 
-def _rail_sources(engine: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Real content for the side piles: the pipeline's own cached verdicts + passages from the curated evidence KB."""
+def _real_sources(engine: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The pipeline's own demo cache (tab1 verdicts, tab2 4-language runs) and the curated KB passages."""
     cache = getattr(engine, "demo_cache", None) or {}
     paths = getattr(engine, "paths", None)
     if not cache.get("tab1"):
@@ -2418,7 +1491,6 @@ def _rail_sources(engine: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any
                 cache = load_json(paths["demo_cache"])
         except Exception:
             cache = {}
-    verdicts = [r for r in (cache.get("tab1") or {}).values() if isinstance(r, dict) and r.get("verdict")]
     kb: list[dict[str, Any]] = []
     try:
         paths = paths or ensure_dirs()
@@ -2427,112 +1499,1134 @@ def _rail_sources(engine: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any
             kb = [p for p in load_json(kb_path) if isinstance(p, dict) and p.get("text")]
     except Exception:
         kb = []
-    return verdicts, kb
+    return cache or {}, kb
 
 
-def _rails_html(verdicts: list[dict[str, Any]], kb: list[dict[str, Any]]) -> str:
-    """Two piles of little papers drifting down the desk. Every item is real project data:
-    a cached pipeline verdict (claim, stamp, confidence, top evidence) or an evidence passage from the curated KB."""
-    def short(t: str, n: int) -> str:
-        t = _clean_snippet(t)
-        return t if len(t) <= n else t[: n - 1].rstrip() + "…"
-
-    tilts = ("-7deg", "5deg", "-3deg", "8deg", "-9deg", "4deg", "-5deg", "7deg", "-2deg", "6deg")
-    shifts = ("-14px", "12px", "-6px", "16px", "-18px", "8px", "-10px", "14px", "-4px", "10px")
-
-    def wrap(i: int, inner: str) -> str:
-        return (f"<div class='np-mini' style='--tilt:{tilts[i % 10]};--shift:{shifts[i % 10]};z-index:{(i * 7) % 5 + 1}'>"
-                f"<div class='m'>The PolyVerity Times</div>{inner}<div class='lines'></div></div>")
-
-    def verdict_mini(i: int, r: dict[str, Any]) -> str:
-        lang = str(r.get("detected_lang", ""))
-        d = "rtl" if lang == "ar" else "ltr"
-        ev = (r.get("evidences") or [{}])[0]
-        ev_txt = ev.get("localized_text") or ev.get("text") or ""
-        conf = "" if r.get("no_relevant_evidence") else f"{float(r.get('confidence', 0)):.0%} sure"
-        return wrap(i, f"<div class='d'><span>Fact check · {html.escape(lang.upper())}</span><span>{conf}</span></div>"
-                       f"<div class='h' dir='{d}'>{html.escape(short(str(r.get('claim', '')), 70))}</div>"
-                       f"{_stamp(str(r['verdict']))}"
-                       + (f"<div class='t' dir='{'rtl' if ev.get('lang') == 'ar' and ev_txt == ev.get('text') else 'ltr'}'>"
-                          f"{html.escape(short(ev_txt, 80))}</div>" if ev_txt else ""))
-
-    def kb_mini(i: int, p: dict[str, Any]) -> str:
-        lang = str(p.get("lang", ""))
-        d = "rtl" if lang == "ar" else "ltr"
-        topic = str(p.get("topic", "")).replace("_", " ").strip().title()
-        return wrap(i, f"<div class='d'><span>Evidence archive · {html.escape(lang.upper())}</span><span></span></div>"
-                       f"<div class='h'>{html.escape(topic)}</div>"
-                       f"<div class='t' dir='{d}'>{html.escape(short(str(p['text']), 110))}</div>")
-
-    # one KB passage per topic, rotating through the four languages, so the piles stay varied
-    picked, seen = [], set()
-    for k, p in enumerate(kb):
-        topic = p.get("topic")
-        if topic in seen or p.get("lang") != LANGS[len(picked) % len(LANGS)]:
+def _stories_payload(cache: dict[str, Any], source_map: dict[str, str]) -> list[dict[str, Any]]:
+    """Story slides built from cached pipeline results: claim -> verdict -> evidence -> all 4 languages."""
+    seed_of = {normalize_text(c["claim"]): normalize_text(c["en_seed"]) for c in CURATED_DEMO_CLAIMS}
+    label_of = {normalize_text(c["claim"]): c["pill"] for c in CURATED_DEMO_CLAIMS}
+    stories = []
+    for i, (claim, res) in enumerate((cache.get("tab1") or {}).items()):
+        if not isinstance(res, dict) or not res.get("verdict"):
             continue
-        seen.add(topic)
-        picked.append(p)
-        if len(picked) >= 10:
-            break
-    items = []
-    for j in range(max(len(verdicts), len(picked))):
-        if j < len(verdicts):
-            items.append(("v", verdicts[j]))
-        if j < len(picked):
-            items.append(("k", picked[j]))
-    if not items:
-        return ""
-    minis = [verdict_mini(i, x) if kind == "v" else kb_mini(i, x) for i, (kind, x) in enumerate(items)]
-    left, right = "".join(minis[0::2]), "".join(minis[1::2])
-    # each track holds its papers twice so the endless downward drift loops seamlessly
-    return (f"<div class='np-rail left' aria-hidden='true'><div class='np-rail-track'>{left}{left}</div></div>"
-            f"<div class='np-rail right' aria-hidden='true'><div class='np-rail-track'>{right}{right}</div></div>")
+        lang, verdict = res.get("detected_lang", "en"), _shown_verdict(res)
+        slides: list[dict[str, Any]] = [
+            {"t": "claim", "text": res.get("claim", claim), "dir": _dir(lang), "lang": NATIVE_NAMES.get(lang, lang)},
+            {"t": "verdict", "html": _sticker(verdict, "big"), "sentence": _plain_sentence(res),
+             "conf": None if res.get("no_relevant_evidence") else f"{float(res.get('confidence', 0)):.0%}"},
+        ]
+        evs = [{"lang": e["lang"].upper(), "dir": _dir(e["lang"]), "text": _trim(e.get("text", ""), 220),
+                "score": f"{float(e.get('score', 0)):.2f}", "src": _source_label(source_map.get(str(e.get('doc_id')), ''))}
+               for e in (res.get("evidences") or [])[:3]]
+        if evs:
+            slides.append({"t": "evidence", "items": evs})
+        t2 = (cache.get("tab2") or {}).get(seed_of.get(normalize_text(res.get("claim", claim)), ""), {})
+        rows = [{"name": NATIVE_NAMES.get(r["lang"], r["lang"]), "dir": _dir(r["lang"]),
+                 "claim": _trim(_real_translation(r["translated_claim"]) or (r["translated_claim"] if r.get("is_source") else
+                                "Translation appears in live mode (NLLB-200)"), 120),
+                 "html": _sticker(r["ours_verdict"], "small")} for r in t2.get("rows", [])]
+        if rows:
+            slides.append({"t": "langs", "rows": rows, "consistent": bool(t2.get("ours_consistent"))})
+        stories.append({"id": f"s{i}", "lang": lang, "glyph": LANG_GLYPH.get(lang, "?"), "grad": LANG_GRADIENT.get(lang, LANG_GRADIENT["en"]),
+                        "label": _trim(label_of.get(normalize_text(res.get("claim", claim)), res.get("claim", claim)), 22), "slides": slides})
+    return stories
 
 
-def _guide_html(engine: Any) -> tuple[str, str]:
-    """Stamp legend + reader questions, describing what this code actually does (values read from the engine/config)."""
-    tau = float(getattr(engine, "default_threshold", 0.0))
-    items = (
-        ("Supports", "The retrieved evidence entails the claim."),
-        ("Refutes", "The retrieved evidence contradicts the claim."),
-        ("Not Enough Info", "Related evidence, but it neither confirms nor contradicts."),
-        (ABSTAIN_LABEL, f"Calibrated confidence is below the {tau:.0%} threshold, so no firm verdict."),
-        (NO_EVIDENCE_LABEL, f"No evidence passes the {MIN_EVIDENCE_SIMILARITY:.2f} relevance gate, so we don't guess."),
+def _stories_bar_html(stories: list[dict[str, Any]]) -> str:
+    bubbles = "".join(
+        f"<button class='ig-story' data-story='{s['id']}'><span class='ig-av lg'><span class='ring'></span>"
+        f"<span class='face' style='background:{s['grad']}'>{s['glyph']}</span></span><span class='lbl'>{html.escape(s['label'])}</span></button>"
+        for s in stories
     )
-    rows = "".join(
-        f"<div class='np-legend-row'><div>{_stamp(k)}</div><div><h4>{VERDICT_PLAIN[k]}</h4><p>{d}</p></div></div>"
-        for k, d in items
-    )
-    ver = str(getattr(engine, "verifier_version", "v1")).upper()
-    rerank = " + bge-reranker-v2-m3" if getattr(engine, "has_reranker", False) else ""
-    letters = (
-        ("“Which languages work?”", "English, Hindi (Devanagari), Arabic (right-to-left) and Russian (Cyrillic). "
-                                    "The language is detected from the script."),
-        ("“Where's the evidence from?”", "Our indexed corpus: XNLI premises and X-FACT evidence snippets in all four "
-                                          "languages, plus a curated fact library. It is searched across languages without translating first."),
-        ("“Which models are used?”", f"BGE-M3 retrieval{rerank}, the {ver} mDeBERTa-v3 verifier with temperature "
-                                      "calibration, and NLLB-200 for translation. All open-source, no paid APIs."),
-        ("“Why ‘unverified’ sometimes?”", f"When calibrated confidence is under {tau:.0%}, we show UNVERIFIED instead of guessing."),
-    )
-    letters_html = "".join(f"<div class='np-letter'><div class='q'>{q}</div><div class='a'>{a}</div></div>" for q, a in letters)
-    legend = (
-        "<div class='np'><div class='np-src-h' style='margin-top:6px;'>Our stamps, explained</div>"
-        f"<div class='np-legend' style='grid-template-columns:1fr;'>{rows}</div></div>"
-    )
-    letters_page = (
-        "<div class='np'><div class='np-section' style='font-size:clamp(34px,3.6vw,54px);'>Letters to the Editor</div>"
-        f"<div class='np-letters'>{letters_html}</div></div>"
-    )
-    return legend, letters_page
+    data = html.escape(json.dumps(stories, ensure_ascii=False), quote=True)
+    if not bubbles:
+        bubbles = "<div class='ig-stories-empty'>Stories appear once the pipeline has built its demo cache.</div>"
+    return f"<div class='ig-stories'>{bubbles}</div><div id='ig-stories-data' hidden data-json=\"{data}\"></div>"
 
 
-def _section_head(page_no: int, title: str, deck: str) -> str:
-    return f"<div class='np'><div class='np-section'>{html.escape(title)}</div><p class='np-section-deck'>{deck}</p></div>"
+EMPTY_STATE_HTML = ""
 
 
-def _step_label(n: str, title: str, hint: str = "") -> str:
-    hint_html = f"<div class='np-step-hint'>{hint}</div>" if hint else ""
-    return f"<div class='np'><div class='np-step'><span class='n'>{n}</span>{title}</div>{hint_html}</div>"
+def _render_stress_html(out: dict[str, Any]) -> str:
+    """4-language stress test: EN / HI / AR / RU side by side, PolyVerity vs the B1b baseline, match / flip per language."""
+    rows = out["rows"]
+
+    def agree(labels: list[str]) -> int:
+        return max(labels.count(x) for x in set(labels)) if labels else 0
+
+    ours = [r["ours_verdict"] if r["ours_verdict"] == NO_EVIDENCE_LABEL else r["ours_raw_label"] for r in rows]
+    base = [r["b1b_verdict"] for r in rows]
+    n_o, n_b, n = agree(ours), agree(base), len(rows)
+    ref = next((k for k, r in enumerate(rows) if r.get("is_source")), 0)
+    cards = []
+    for i, r in enumerate(rows):
+        lang = r["lang"]
+        mo = "<span class='ref'>original</span>" if i == ref else ("<span class='ok'>✓ match</span>" if ours[i] == ours[ref] else "<span class='flip'>✗ flips</span>")
+        mb = "<span class='ref'>original</span>" if i == ref else ("<span class='ok'>✓ match</span>" if base[i] == base[ref] else "<span class='flip'>✗ flips</span>")
+        conf = "" if r["ours_verdict"] == NO_EVIDENCE_LABEL else f"{float(r['ours_confidence']):.0%}"
+        claim = _real_translation(r["translated_claim"]) if i != ref else r["translated_claim"]
+        q = (f"<div class='q' dir='{_dir(lang)}'>{html.escape(_quoted(_trim(claim, 150), lang))}</div>" if claim
+             else "<div class='q na'>Translation appears in live mode (NLLB-200)</div>")
+        cards.append(
+            f"<div class='bx-lc' style='--lg:{LANG_GRADIENT.get(lang)}'><div class='hd'>{html.escape(NATIVE_NAMES.get(lang, lang))}</div>{q}"
+            f"<div class='vs'><div class='row'><span class='who'>PolyVerity</span>{_sticker(r['ours_verdict'], 'small')}"
+            f"<span class='cf'>{conf}</span>{mo}</div>"
+            f"<div class='row'><span class='who'>Baseline</span><b>{html.escape(VERDICT_PLAIN.get(r['b1b_verdict'], r['b1b_verdict']))}</b>{mb}</div></div></div>"
+        )
+    col_o = "#16a34a" if n_o == n else "#dc2626"
+    col_b = "#16a34a" if n_b == n else "#dc2626"
+    return (
+        f"<article class='ig-post bx-stress'><header class='ig-post-h'>{_avatar(rows[ref]['lang'] if rows else 'en')}<div>"
+        f"<div class='u'>polyverity {_verified()}</div><div class='s'><span>4-Language stress test</span></div></div></header>"
+        f"<div class='bx-lgrid'>{''.join(cards)}</div>"
+        f"<div class='ig-score'><div><b style='color:{col_o}'>{n_o}/{n}</b><span>PolyVerity agree</span></div>"
+        f"<div><b style='color:{col_b}'>{n_b}/{n}</b><span>Baseline (B1b) agree</span></div></div>"
+        f"<div class='ig-cap'><b>polyverity</b> The same claim, checked separately in English, हिन्दी, العربية and Русский. "
+        f"A trustworthy checker gives the same verdict every time.</div></article>"
+    )
+
+
+def _render_translation_html(res: dict[str, Any]) -> str:
+    src, tgt = res["src_lang"], res["tgt_lang"]
+    return (
+        f"<div class='ig-card ig-tr-out'><div class='h'>{html.escape(LANG_NAMES.get(src, src))} → {html.escape(LANG_NAMES.get(tgt, tgt))}</div>"
+        f"<div class='o' dir='{_dir(tgt)}'>{html.escape(res['translation'])}</div>"
+        f"<div class='src' dir='{_dir(src)}'>{html.escape(res['source_text'])}</div>"
+        f"<div class='f'>{html.escape(res.get('engine', 'NLLB-200'))} · {float(res.get('latency_ms', 0)):.0f} ms</div></div>"
+    )
+
+
+TRANSLATE_EMPTY_HTML = ""
+
+
+def _chat_user_html(text: str) -> str:
+    return f"<div class='ig-msg me'><div class='b' dir='{_dir(detect_lang(normalize_text(text)))}'>{html.escape(text)}</div></div>"
+
+
+def _chat_bot_html(res: dict[str, Any], source_map: dict[str, str], translations: dict[str, str] | None) -> str:
+    verdict = _shown_verdict(res)
+    evs = []
+    for e in (res.get("evidences") or [])[:3]:
+        evs.append(f"<div class='chip' dir='{_dir(e['lang'])}'><b>{e['lang'].upper()} · {float(e.get('score', 0)):.2f}</b> "
+                   f"{html.escape(_trim(e.get('text', ''), 110))}</div>")
+    ev_html = f"<div class='ev'>{''.join(evs)}</div>" if evs else ""
+    return (
+        f"<div class='ig-msg bot'>{_avatar(res.get('detected_lang', 'en'), 'sm')}<div class='b'>"
+        f"<div class='top'>{_sticker(verdict)}</div><div class='s'>{html.escape(_plain_sentence(res))}</div>"
+        f"{_meter(res)}{_signals(res)}{ev_html}{_multi_row(verdict, res.get('detected_lang', 'en'), translations)}</div></div>"
+    )
+
+
+CHAT_WELCOME_HTML = (
+    "<div class='ig-msg bot'><span class='ig-av sm'><span class='ring'></span><span class='face' style='background:"
+    + LANG_GRADIENT["en"] + "'>✓</span></span><div class='b'>Hi! Paste or forward any message in English, हिन्दी, "
+    "العربية or Русский and I'll check it against the evidence.</div></div>"
+)
+
+UI_APP_JS = r"""
+() => {
+  const dropDark = () => { document.body.classList.remove('dark'); document.querySelectorAll('.dark').forEach(e => e.classList.remove('dark')); };
+  dropDark(); setTimeout(dropDark, 300);
+  if (window.__igInstalled) return; window.__igInstalled = true;
+  const EASE = 'cubic-bezier(.22,1,.36,1)';
+
+  /* ---------- interface language: follows the language chosen at sign-in ---------- */
+  const I18N = __I18N__;
+  let LANG = 'en';
+  const tr = s => (LANG === 'en' || !I18N[s]) ? s : (I18N[s][LANG] || s);
+  const KEEP = 'textarea, script, style, input, .ig-media .q, .ig-ev-t, .ig-ev-tr, .ig-kb, .ig-msg.me, .ig-slide .q, .ig-ml, .ig-tr-out .o, .ig-tr-out .src, .ig-chip, .ig-story .lbl, .ig-viewer .claim .q, .ig-viewer .evidence .e div, .ig-viewer .langs .q, .ig-hl, .ig-tile .t, .ig-me-name, .ig-hello';
+  function localizeText(n) {
+    const p = n.parentElement; if (!p || p.closest(KEEP)) return;
+    const cur = n.nodeValue.trim(); if (!cur) return;
+    // Gradio re-renders by reusing text nodes: if this node now holds different content, forget what it used to say
+    if (n.__en !== undefined && cur !== n.__en && !Object.values(I18N[n.__en] || {}).includes(cur)) n.__en = undefined;
+    if (n.__en === undefined) { if (!I18N[cur]) return; n.__en = cur; }
+    const want = tr(n.__en);
+    if (cur !== want) n.nodeValue = n.nodeValue.replace(cur, want);
+  }
+  function localize(root) {
+    if (!root) return;
+    if (root.nodeType === 3) return localizeText(root);
+    if (root.nodeType !== 1) return;
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); let n;
+    while ((n = w.nextNode())) localizeText(n);
+    (root.matches && root.matches('[placeholder]') ? [root] : []).concat([...root.querySelectorAll('[placeholder]')]).forEach(el => {
+      if (el.dataset.enPh === undefined) { if (!I18N[el.placeholder]) return; el.dataset.enPh = el.placeholder; }
+      const want = tr(el.dataset.enPh); if (el.placeholder !== want) el.placeholder = want;
+    });
+  }
+  function setLang(l) {
+    LANG = ['hi', 'ar', 'ru'].includes(l) ? l : 'en';
+    document.documentElement.lang = LANG;
+    document.body.classList.toggle('ig-lang-ar', LANG === 'ar');
+    localize(document.body);
+  }
+  new MutationObserver(ms => ms.forEach(m => {
+    if (m.type === 'characterData') localizeText(m.target); else m.addedNodes.forEach(localize);
+  })).observe(document.body, { childList: true, subtree: true, characterData: true });
+  window.pvSetLang = setLang;
+
+  /* ---------- splash ---------- */
+  try { const su = JSON.parse(localStorage.getItem('pv-user') || 'null'); if (su) LANG = su.lang || 'en'; } catch (e) {}
+  const splash = document.createElement('div'); splash.className = 'ig-splash';
+  splash.innerHTML = "<div class='bx-tiles'><i>Aa</i><i>अ</i><i>ع</i><i>Я</i></div><div class='name'>PolyVerity</div><div class='from'>" + tr('fact-checking in 4 languages') + "</div>";
+  document.body.appendChild(splash);
+  setTimeout(() => splash.classList.add('out'), 1300); setTimeout(() => splash.remove(), 2000);
+
+  /* ---------- appearance: light / dark like Instagram, remembered between visits ---------- */
+  const setTheme = dark => { document.body.classList.toggle('ig-dark', dark);
+    document.querySelectorAll('.ig-theme span').forEach(s => s.textContent = dark ? 'Light mode' : 'Dark mode');
+    try { localStorage.setItem('pv-theme', dark ? 'dark' : 'light'); } catch (e) {} };
+  let savedDark = false; try { savedDark = localStorage.getItem('pv-theme') === 'dark'; } catch (e) {}
+  setTheme(savedDark); setTimeout(() => setTheme(document.body.classList.contains('ig-dark')), 600);
+  document.addEventListener('click', e => { if (e.target.closest('.ig-theme')) { e.preventDefault(); setTheme(!document.body.classList.contains('ig-dark')); } });
+
+  /* ---------- profile sign-in: a username + preferred language, kept only in this browser (no password, no server) ---------- */
+  const HELLO = { en: 'Hi', hi: 'नमस्ते', ar: 'مرحبًا', ru: 'Привет' };
+  const getUser = () => { try { return JSON.parse(localStorage.getItem('pv-user') || 'null'); } catch (e) { return null; } };
+  const applyUser = u => {
+    setLang(u ? u.lang : 'en');
+    document.querySelectorAll('.ig-signout span').forEach(el => el.textContent = u ? 'Sign out' : 'Sign in');
+    document.querySelectorAll('.ig-me-name').forEach(el => el.textContent = u ? '@' + u.name : 'Sign in');
+    document.querySelectorAll('.ig-me-av').forEach(el => { el.textContent = u ? u.name[0].toUpperCase() : '?'; el.classList.toggle('on', !!u); });
+    document.querySelectorAll('.ig-hello').forEach(el => { el.textContent = u ? `${HELLO[u.lang] || 'Hi'}, @${u.name} 👋`.replace(' 👋', '') : '';
+      el.dir = u && u.lang === 'ar' ? 'rtl' : 'ltr'; });
+    document.querySelectorAll('.ig-post.fresh').forEach(tagPost);
+  };
+  const tagPost = p => {
+    const u = getUser(); const s = p.querySelector('.ig-post-h .s'); if (!s) return;
+    let by = p.querySelector('.ig-by'); if (!u) { if (by) by.remove(); return; }
+    if (!by) { by = document.createElement('div'); by.className = 'ig-by'; s.after(by); }
+    by.innerHTML = `<span>checked by</span> @${esc(u.name)}`;
+  };
+  const gate = document.createElement('div'); gate.className = 'ig-gate';
+  gate.innerHTML = `<div class='card'><div class='ig-logo'>PolyVerity</div>
+    <p class='lead'>Fact-check anything in English, हिन्दी, العربية or Русский.</p>
+    <input class='nm' maxlength='24' placeholder='Choose a username' autocomplete='off'>
+    <div class='lbl'>Your language</div>
+    <div class='langs'><button data-l='en'>English</button><button data-l='hi'>हिन्दी</button><button data-l='ar'>العربية</button><button data-l='ru'>Русский</button></div>
+    <button class='go'>Continue</button><button class='guest'>Continue as guest</button><button class='out'>Sign out</button>
+    <p class='note'>Your profile is saved only in this browser. No password and no account server.</p></div>`;
+  document.body.appendChild(gate);
+  let pickLang = 'en';
+  const pick = l => { pickLang = l; gate.querySelectorAll('.langs button').forEach(b => b.classList.toggle('on', b.dataset.l === l)); setLang(l); };
+  const openGate = (why) => { gate.querySelector('.lead').textContent = why || 'Fact-check anything in English, हिन्दी, العربية or Русский.'; const u = getUser(); gate.querySelector('.nm').value = u ? u.name : ''; pick(u ? u.lang : 'en');
+    gate.classList.toggle('signed', !!u); gate.classList.add('open'); setTimeout(() => gate.querySelector('.nm').focus(), 200); };
+  const closeGate = () => gate.classList.remove('open');
+  gate.querySelector('.langs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) pick(b.dataset.l); });
+  gate.querySelector('.go').addEventListener('click', () => {
+    const name = gate.querySelector('.nm').value.trim().replace(/^@/, '').replace(/[^\p{L}\p{N}_.]/gu, '').slice(0, 24);
+    if (!name) { gate.querySelector('.nm').classList.add('err'); setTimeout(() => gate.querySelector('.nm').classList.remove('err'), 600); return; }
+    try { localStorage.setItem('pv-user', JSON.stringify({ name, lang: pickLang })); } catch (e) {}
+    applyUser(getUser()); closeGate(); toast(tr('Welcome,') + ` @${name}`); renderProfile(); markLikes();
+  });
+  gate.querySelector('.nm').addEventListener('keydown', e => { if (e.key === 'Enter') gate.querySelector('.go').click(); });
+  gate.querySelector('.guest').addEventListener('click', () => { try { localStorage.setItem('pv-guest', '1'); } catch (e) {} closeGate(); setLang(pickLang); });
+  gate.querySelector('.out').addEventListener('click', () => { try { localStorage.removeItem('pv-user'); } catch (e) {} applyUser(null); closeGate(); toast('Signed out'); renderProfile(); markLikes(); window.igView('home'); });
+  document.addEventListener('click', e => { if (e.target.closest('.ig-me')) { e.preventDefault(); if (getUser()) window.igView('profile'); else openGate(); } });
+  const bootUser = () => { if (!document.querySelector('.ig-me')) return setTimeout(bootUser, 200);
+    applyUser(getUser()); let guest = false; try { guest = localStorage.getItem('pv-guest') === '1'; } catch (e) {}
+  };
+  bootUser();
+  new MutationObserver(() => document.querySelectorAll('.ig-post.fresh').forEach(p => { if (!p.querySelector('.ig-by') && getUser()) tagPost(p); }))
+    .observe(document.body, { childList: true, subtree: true });
+
+  /* ---------- likes, past searches and the profile page (stored with the profile in this browser) ---------- */
+  const store = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem(k) || 'null'); localStorage.setItem(k, JSON.stringify(v)); } catch (e) { return null; } };
+  const ukey = k => { const u = getUser(); return u ? `pv-${k}-${u.name}` : null; };
+  const getLikes = () => (ukey('likes') && store(ukey('likes'))) || {};
+  const getHist = () => (ukey('hist') && store(ukey('hist'))) || [];
+  const markLikes = () => { const L = getLikes(); document.querySelectorAll('.ig-post[data-pid]').forEach(p => {
+    const b = p.querySelector('.ig-act.like'); if (b) b.classList.toggle('on', !!L[p.dataset.pid]); }); };
+  const snapshot = post => { const c = post.cloneNode(true); c.classList.remove('fresh', 'popping', 'ig-pending', 'seen'); c.classList.add('revealed');
+    c.querySelectorAll('.ig-by').forEach(x => x.remove()); return c.outerHTML; };
+  const toggleLike = (btn) => {
+    const post = btn.closest('.ig-post'); if (!post) return;
+    if (!getUser()) { openGate('Sign in to like posts and keep them on your profile.'); return; }
+    const L = getLikes(), id = post.dataset.pid;
+    if (L[id]) { delete L[id]; } else { L[id] = { id, html: snapshot(post), claim: post.dataset.claim, verdict: post.dataset.verdict,
+      color: post.dataset.color, lang: post.dataset.lang, ts: Date.now() }; }
+    store(ukey('likes'), L); markLikes(); renderProfile();
+    btn.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.35)' }, { transform: 'scale(1)' }], { duration: 380, easing: EASE });
+    if (L[id]) toast('Saved to your liked posts');
+  };
+  const remember = (text, verdict, color, lang) => {
+    if (!getUser() || !text) return;
+    const H = getHist().filter(h => h.text !== text); H.unshift({ text, verdict, color, lang, ts: Date.now() });
+    store(ukey('hist'), H.slice(0, 24)); renderProfile();
+  };
+  const GLYPH = { en: 'Aa', hi: 'अ', ar: 'ع', ru: 'Я' };
+  const scriptLang = t => /[ऀ-ॿ]/.test(t) ? 'hi' : /[؀-ۿ]/.test(t) ? 'ar' : /[Ѐ-ӿ]/.test(t) ? 'ru' : 'en';
+  function renderProfile() {
+    const root = document.getElementById('ig-profile-root'); if (!root) return;
+    const u = getUser();
+    if (!u) { root.innerHTML = `<div class='ig-card ig-prof-empty'><div class='ig-h1'>Your profile</div><p class='ig-sub'>Sign in to like posts and keep a history of your checks.</p><button class='ig-prof-btn go-signin'>Sign in</button></div>`; return; }
+    const L = Object.values(getLikes()).sort((a, b) => b.ts - a.ts), H = getHist();
+    const hl = H.length ? H.map((h, i) => `<button class='ig-hl' data-i='${i}' title='${esc(h.text)}'><span class='ring' style='background:${h.color || '#8e8e8e'}'></span>` +
+      `<span class='face'>${GLYPH[h.lang] || '?'}</span><span class='lbl'>${esc(h.text.slice(0, 14))}${h.text.length > 14 ? '…' : ''}</span></button>`).join('')
+      : `<div class='ig-hl-empty'>Your past searches will appear here as highlights.</div>`;
+    const grid = L.length ? L.map(l => `<button class='ig-tile' data-id='${esc(l.id)}' style='--vc:${l.color || '#8e8e8e'}'><span class='g g-${esc(l.lang)}'></span>` +
+      `<span class='t' dir='${l.lang === 'ar' ? 'rtl' : 'ltr'}'>${esc((l.claim || '').slice(0, 90))}</span><span class='v'>${esc(l.verdict || '')}</span></button>`).join('')
+      : `<div class='ig-grid-empty'>${'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 20.5s-7.5-4.6-9.2-9.3C1.6 7.7 4 4.5 7.3 4.5c2 0 3.6 1.1 4.7 2.8 1.1-1.7 2.7-2.8 4.7-2.8 3.3 0 5.7 3.2 4.5 6.7-1.7 4.7-9.2 9.3-9.2 9.3z"/></svg>'}<b>No liked posts yet</b><span>Tap ♥ on any post in your feed.</span></div>`;
+    root.innerHTML = `<div class='ig-prof'><div class='ig-prof-head'><span class='ig-prof-av'><span class='ring'></span><span class='face'>${esc(u.name[0].toUpperCase())}</span></span>` +
+      `<div class='meta'><div class='nm'>@${esc(u.name)}</div><div class='stats'><span><b>${H.length}</b> <i>checks</i></span><span><b>${L.length}</b> <i>liked</i></span></div>` +
+      `<div class='lang'>${esc({ en: 'English', hi: 'हिन्दी', ar: 'العربية', ru: 'Русский' }[u.lang] || '')}</div>` +
+      `<div class='btns'><button class='ig-prof-btn edit'>Edit profile</button></div></div></div>` +
+      `<div class='ig-hls'>${hl}</div><div class='ig-tabs'><span class='on'>♥ Liked</span></div><div class='ig-grid'>${grid}</div></div>`;
+  }
+  const modal = document.createElement('div'); modal.className = 'ig-modal'; modal.innerHTML = "<div class='inner'></div><button class='ig-modal-x' aria-label='Close'>×</button>";
+  document.body.appendChild(modal);
+  const openModal = id => { const l = getLikes()[id]; if (!l) return; modal.querySelector('.inner').innerHTML = l.html; markLikes(); modal.classList.add('open'); };
+  modal.addEventListener('click', e => { if (e.target === modal || e.target.closest('.ig-modal-x')) modal.classList.remove('open'); });
+  const recheck = text => {
+    window.igView('home');
+    const ta = document.querySelector('#ig-view-home .ig-composer textarea'), btn = document.querySelector('#ig-check-btn');
+    if (!ta || !btn) return;
+    ta.value = text; ta.dispatchEvent(new Event('input', { bubbles: true })); setTimeout(() => btn.click(), 120);
+  };
+  document.addEventListener('click', e => {
+    const lk = e.target.closest('.ig-act.like'); if (lk) { e.stopImmediatePropagation(); toggleLike(lk); return; }
+    if (e.target.closest('.go-signin') || e.target.closest('.ig-prof-btn.edit')) { openGate(); return; }
+    const t = e.target.closest('.ig-tile'); if (t) { openModal(t.dataset.id); return; }
+    const h = e.target.closest('.ig-hl'); if (h) { const it = getHist()[+h.dataset.i]; if (it) recheck(it.text); return; }
+  }, true);
+  new MutationObserver(() => {
+    document.querySelectorAll('.ig-post.fresh:not(.logged)').forEach(p => { p.classList.add('logged'); remember(p.dataset.claim, p.dataset.verdict, p.dataset.color, p.dataset.lang); });
+    document.querySelectorAll('.ig-msg.bot:not(.logged)').forEach(b => { b.classList.add('logged'); const me = b.previousElementSibling;
+      const st = b.querySelector('.ig-sticker'); if (me && me.classList.contains('me') && st)
+        remember(me.textContent.trim(), st.querySelector('.w').textContent, getComputedStyle(st).getPropertyValue('--vc').trim(), scriptLang(me.textContent)); });
+    markLikes();
+  }).observe(document.body, { childList: true, subtree: true });
+
+  /* ---------- left rail: search, liked posts, More menu ---------- */
+  const moreMenu = () => document.querySelector('.ig-more-menu');
+  document.addEventListener('click', e => {
+    const more = e.target.closest('.ig-rail-more');
+    if (more) { e.preventDefault(); moreMenu() && moreMenu().classList.toggle('open'); return; }
+    if (!e.target.closest('.ig-more-menu') && moreMenu()) moreMenu().classList.remove('open');
+    if (e.target.closest('.ig-rail-search')) {
+      e.preventDefault(); window.igView('home');
+      setTimeout(() => { const ta = document.querySelector('#ig-view-home .ig-composer textarea');
+        if (ta) { ta.scrollIntoView({ behavior: 'smooth', block: 'center' }); ta.focus({ preventScroll: true }); } }, 120);
+      return;
+    }
+    if (e.target.closest('.ig-rail-likes')) { e.preventDefault(); if (getUser()) window.igView('profile'); else openGate('Sign in to like posts and keep them on your profile.'); return; }
+    if (e.target.closest('.ig-lang-btn')) { e.preventDefault(); moreMenu().classList.remove('open'); openGate(); return; }
+    if (e.target.closest('.ig-signout')) {
+      e.preventDefault(); moreMenu().classList.remove('open');
+      if (!getUser()) { openGate(); return; }
+      try { localStorage.removeItem('pv-user'); } catch (err) {}
+      applyUser(null); renderProfile(); markLikes(); toast('Signed out'); window.igView('home');
+    }
+  });
+
+  /* ---------- views (Home / Messages / 4 Languages / Translate) ---------- */
+  window.igView = v => {
+    document.querySelectorAll('.ig-view').forEach(el => el.classList.toggle('active', el.id === 'ig-view-' + v));
+    document.querySelectorAll('[data-view]').forEach(el => el.classList.toggle('on', el.dataset.view === v));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (v === 'chat') setTimeout(scrollChat, 50);
+    if (v === 'profile') renderProfile();
+    document.querySelectorAll('.ig-me').forEach(el => el.classList.toggle('on', v === 'profile'));
+  };
+  const scrollChat = () => { const c = document.querySelector('.ig-chat-scroll'); if (c) c.scrollTop = c.scrollHeight; };
+
+  /* ---------- posts: double-tap / reveal / like / save / share / evidence ---------- */
+  const reveal = post => {
+    if (!post || post.classList.contains('revealed')) return;
+    post.classList.add('revealed', 'popping'); setTimeout(() => post.classList.remove('popping'), 900);
+  };
+  let lastTap = 0;
+  document.addEventListener('dblclick', e => { const m = e.target.closest('.ig-media'); if (m) reveal(m.closest('.ig-post')); });
+  document.addEventListener('touchend', e => {
+    const m = e.target.closest('.ig-media'); if (!m) return;
+    const now = Date.now(); if (now - lastTap < 320) { reveal(m.closest('.ig-post')); e.preventDefault(); } lastTap = now;
+  });
+  document.addEventListener('click', e => {
+    const nav = e.target.closest('[data-view]'); if (nav) { e.preventDefault(); window.igView(nav.dataset.view); return; }
+    const rv = e.target.closest('.ig-reveal'); if (rv) { reveal(rv.closest('.ig-post')); return; }
+    const save = e.target.closest('.ig-act.save'); if (save) { save.classList.toggle('on'); return; }
+    const com = e.target.closest('.ig-act.comment'); if (com) { const p = com.closest('.ig-post'); reveal(p); const d = p.querySelector('details'); if (d) d.open = !d.open; return; }
+    const sh = e.target.closest('.ig-act.share'); if (sh) { navigator.clipboard && navigator.clipboard.writeText(sh.dataset.share || ''); toast('Copied — paste it anywhere'); return; }
+    const dot = e.target.closest('.ig-carousel .dots i'); if (dot) { const tr = dot.closest('.ig-carousel').querySelector('.track'); tr.scrollTo({ left: tr.clientWidth * (+dot.dataset.i), behavior: 'smooth' }); return; }
+  });
+  function toast(msg) { const t = document.createElement('div'); t.className = 'ig-toast'; t.textContent = tr(msg); document.body.appendChild(t);
+    setTimeout(() => t.classList.add('out'), 1600); setTimeout(() => t.remove(), 2100); }
+  // carousel dots follow the swipe
+  document.addEventListener('scroll', e => {
+    const tr = e.target; if (!tr.classList || !tr.classList.contains('track')) return;
+    const i = Math.round(tr.scrollLeft / Math.max(1, tr.clientWidth));
+    tr.parentElement.querySelectorAll('.dots i').forEach((d, k) => d.classList.toggle('on', k === i));
+  }, true);
+  // new results arrive: freshly checked posts burst their sticker; chats scroll to the newest message
+  new MutationObserver(() => {
+    document.querySelectorAll('.ig-post.fresh:not(.seen)').forEach((p, k) => { p.classList.add('seen');
+      if (k === 0) {   // the newest answer: scroll it into view, then burst the verdict sticker
+        const y = p.getBoundingClientRect().top + window.scrollY - 16;
+        window.scrollTo({ top: y, behavior: 'smooth' });
+        setTimeout(() => reveal(p), 650);
+      } else { reveal(p); }
+    });
+    document.querySelectorAll('.ig-carousel:not(.init)').forEach(c => { c.classList.add('init'); const d = c.querySelector('.dots i'); if (d) d.classList.add('on'); });
+    scrollChat();
+  }).observe(document.body, { childList: true, subtree: true });
+
+  /* ---------- endless feed: reveal the next batch of real posts as the reader nears the bottom ---------- */
+  let loading = false;
+  const loadMore = () => {
+    if (loading) return;
+    const pending = [...document.querySelectorAll('#ig-view-home .ig-post.ig-pending')];
+    const sentinel = document.querySelector('.ig-sentinel');
+    if (!pending.length) { if (sentinel) sentinel.classList.add('done'); const c = document.querySelector('.ig-caught'); if (c) c.classList.add('show'); return; }
+    loading = true; if (sentinel) sentinel.classList.add('busy');
+    setTimeout(() => { pending.slice(0, 6).forEach(p => p.classList.remove('ig-pending')); if (sentinel) sentinel.classList.remove('busy'); loading = false; }, 650);
+  };
+  const watchFeed = () => {
+    const s = document.querySelector('.ig-sentinel'); if (!s) return setTimeout(watchFeed, 300);
+    new IntersectionObserver(es => es.forEach(e => e.isIntersecting && loadMore()), { rootMargin: '600px 0px' }).observe(s);
+  };
+  watchFeed();
+
+  /* ---------- stories viewer ---------- */
+  let stories = [], si = 0, sj = 0, timer = null, paused = false, startedAt = 0, elapsed = 0;
+  const DUR = 5200;
+  const loadStories = () => { const el = document.getElementById('ig-stories-data'); try { stories = JSON.parse(el ? el.dataset.json : '[]'); } catch (e) { stories = []; } };
+  const viewer = document.createElement('div'); viewer.className = 'ig-viewer';
+  viewer.innerHTML = "<div class='box'><div class='bars'></div><div class='head'></div><div class='stage'></div>" +
+    "<button class='ig-viewer-x' aria-label='Close'>×</button><div class='tapL'></div><div class='tapR'></div></div>";
+  document.body.appendChild(viewer);
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+  const slideHTML = s => {
+    if (s.t === 'claim') return `<div class='sl claim'><div class='k'><span>Claim</span> · ${esc(s.lang)}</div><div class='q' dir='${s.dir}'>${s.dir === 'rtl' ? '«' + esc(s.text) + '»' : '“' + esc(s.text) + '”'}</div><div class='k2'>Tap to see the verdict →</div></div>`;
+    if (s.t === 'verdict') return `<div class='sl verdict'><div class='k'>Our verdict</div>${s.html}<div class='s'>${esc(s.sentence)}</div>${s.conf ? `<div class='c'>${esc(s.conf)} <span>sure</span></div>` : ''}</div>`;
+    if (s.t === 'evidence') return `<div class='sl evidence'><div class='k'>The evidence</div>${s.items.map(e => `<div class='e'><b>${esc(e.lang)} · similarity ${esc(e.score)}</b><span>${esc(e.src)}</span><div dir='${e.dir}'>${esc(e.text)}</div></div>`).join('')}</div>`;
+    if (s.t === 'langs') return `<div class='sl langs'><div class='k'><span>Checked in all 4 languages</span> · <span>${s.consistent ? 'consistent ✓' : 'not consistent'}</span></div>${s.rows.map(r => `<div class='r'><div class='n'>${esc(r.name)}</div><div class='q' dir='${r.dir}'>“${esc(r.claim)}”</div>${r.html}</div>`).join('')}</div>`;
+    return '';
+  };
+  const render = () => {
+    const st = stories[si]; if (!st) return close();
+    const box = viewer.querySelector('.box');
+    box.style.setProperty('--grad', st.grad);
+    viewer.querySelector('.bars').innerHTML = st.slides.map((_, k) => `<i><b style='width:${k < sj ? 100 : 0}%'></b></i>`).join('');
+    viewer.querySelector('.head').innerHTML = `<span class='ig-av sm'><span class='ring'></span><span class='face' style='background:${st.grad}'>${esc(st.glyph)}</span></span><b>polyverity</b><span>${esc(st.label)}</span>`;
+    const stage = viewer.querySelector('.stage'); stage.innerHTML = slideHTML(st.slides[sj]);
+    stage.firstElementChild && stage.firstElementChild.animate([{ opacity: 0, transform: 'translateY(14px) scale(.98)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: EASE });
+    elapsed = 0; startedAt = performance.now(); tick();
+    const btn = document.querySelector(`.ig-story[data-story='${st.id}']`); if (btn) btn.classList.add('seen');
+  };
+  const tick = () => {
+    cancelAnimationFrame(timer);
+    const bar = viewer.querySelectorAll('.bars i b')[sj];
+    const step = now => {
+      if (!viewer.classList.contains('open')) return;
+      const t = paused ? elapsed : elapsed + (now - startedAt);
+      if (bar) bar.style.width = Math.min(100, t / DUR * 100) + '%';
+      if (t >= DUR) { next(); return; }
+      timer = requestAnimationFrame(step);
+    };
+    timer = requestAnimationFrame(step);
+  };
+  const next = () => { const st = stories[si]; if (sj < st.slides.length - 1) sj++; else if (si < stories.length - 1) { si++; sj = 0; } else return close(); render(); };
+  const prev = () => { if (sj > 0) sj--; else if (si > 0) { si--; sj = 0; } render(); };
+  const open = id => { loadStories(); si = Math.max(0, stories.findIndex(s => s.id === id)); sj = 0; viewer.classList.add('open'); render(); };
+  const close = () => { viewer.classList.remove('open'); cancelAnimationFrame(timer); };
+  document.addEventListener('click', e => { const b = e.target.closest('.ig-story'); if (b) open(b.dataset.story); });
+  viewer.querySelector('.ig-viewer-x').addEventListener('click', close);
+  viewer.querySelector('.tapR').addEventListener('click', next);
+  viewer.querySelector('.tapL').addEventListener('click', prev);
+  const hold = on => { if (on) { elapsed += performance.now() - startedAt; paused = true; } else { paused = false; startedAt = performance.now(); } };
+  ['pointerdown'].forEach(ev => viewer.querySelector('.stage').addEventListener(ev, () => hold(true)));
+  ['pointerup', 'pointerleave'].forEach(ev => viewer.querySelector('.stage').addEventListener(ev, () => paused && hold(false)));
+  document.addEventListener('keydown', e => { if (!viewer.classList.contains('open')) return;
+    if (e.key === 'ArrowRight') next(); if (e.key === 'ArrowLeft') prev(); if (e.key === 'Escape') close(); });
+}
+"""
+
+UI_CSS = r"""
+:root { --ig: linear-gradient(45deg,#f09433 0%,#e6683c 25%,#dc2743 50%,#cc2366 75%,#bc1888 100%);
+  --ink:#111; --ink-2:#3a3a3a; --ink-3:#6b6b6b; --line:#dbdbdb; --bg:#fafafa; --card:#fff; --blue:#0095f6;
+  --font: 'Inter','Noto Sans Devanagari','Noto Sans Arabic',system-ui,-apple-system,'Segoe UI',sans-serif; }
+body, gradio-app { background: var(--bg) !important; }
+.gradio-container, .dark .gradio-container, .gradio-container.dark { background: transparent !important; max-width: 1180px !important;
+  margin: 0 auto !important; font-family: var(--font) !important; padding: 18px 16px 90px !important;
+  --body-text-color:#111; --body-text-color-subdued:#6b6b6b; --block-background-fill: transparent; --background-fill-primary:#fff;
+  --border-color-primary:#dbdbdb; --input-background-fill:#fff; --input-border-color:#dbdbdb; --input-border-color-focus:#a8a8a8;
+  --color-accent:#0095f6; --block-border-width:0px; --block-shadow:none; --block-padding:0px; --layout-gap:14px;
+  --body-text-size:17px; --input-text-size:18px; --block-label-text-size:15px; --slider-color:#0095f6; }
+footer, .footer { display: none !important; }
+.pv-bare, .pv-bare > div { background: transparent !important; border: none !important; box-shadow: none !important; padding: 0 !important; }
+.ig-ic { width: 26px; height: 26px; flex: none; }
+.ig-verified { width: 15px; height: 15px; vertical-align: -2px; margin-left: 2px; }
+
+/* splash */
+.ig-splash { position: fixed; inset: 0; z-index: 200; background: #fff; display: grid; place-content: center; justify-items: center; gap: 10px;
+  transition: opacity .6s cubic-bezier(.22,1,.36,1); }
+.ig-splash.out { opacity: 0; pointer-events: none; }
+.ig-splash .logo { width: 96px; height: 96px; border-radius: 28px; background: var(--ig); display: grid; place-items: center;
+  animation: ig-pop .8s cubic-bezier(.22,1.4,.36,1) both; box-shadow: 0 18px 40px rgba(220,39,67,.35); }
+.ig-splash .mark { color: #fff; font-size: 54px; font-weight: 800; }
+.ig-splash .name { font-family: 'Grand Hotel', cursive; font-size: 46px; animation: ig-up .7s .2s cubic-bezier(.22,1,.36,1) both; }
+.ig-splash .from { color: var(--ink-3); font-size: 15px; animation: ig-up .7s .35s cubic-bezier(.22,1,.36,1) both; }
+@keyframes ig-pop { from { transform: scale(.4); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes ig-up { from { transform: translateY(12px); opacity: 0; } to { transform: none; opacity: 1; } }
+
+/* layout: left nav | views | right sidebar */
+.ig-shell { align-items: flex-start !important; gap: 28px !important; flex-wrap: nowrap !important; }
+.ig-left { position: sticky; top: 18px; max-width: 230px !important; min-width: 200px !important; }
+.ig-right { position: sticky; top: 18px; max-width: 320px !important; min-width: 280px !important; }
+.ig-center { max-width: 600px !important; min-width: 0 !important; }
+.ig-view:not(.active) { display: none !important; }
+.ig-logo { font-family: 'Grand Hotel', cursive; font-size: 40px; line-height: 1; padding: 10px 12px 22px; }
+.ig-nav { display: flex; flex-direction: column; gap: 4px; }
+.ig-nav a { display: flex; align-items: center; gap: 14px; padding: 12px; border-radius: 12px; color: var(--ink); text-decoration: none;
+  font-size: 18px; font-weight: 500; cursor: pointer; transition: background .2s ease; }
+.ig-nav a:hover { background: #f2f2f2; }
+.ig-nav a.on { font-weight: 800; }
+.ig-nav a.on .ig-ic { stroke-width: 2.6; }
+
+/* cards */
+.ig-card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+.ig-h1 { font-size: 22px; font-weight: 800; margin: 2px 0 4px; }
+.ig-sub { color: var(--ink-3); font-size: 15px; margin: 0 0 10px; }
+.ig-composer textarea, .ig-chat-in textarea, .ig-input textarea { border-radius: 22px !important; border: 1px solid var(--line) !important;
+  padding: 12px 18px !important; font-size: 18px !important; background: #fff !important; }
+.ig-btn { background: var(--blue) !important; color: #fff !important; border: none !important; border-radius: 12px !important;
+  font-weight: 700 !important; font-size: 17px !important; min-height: 48px; transition: filter .2s ease, transform .2s ease !important; }
+.ig-btn:hover { filter: brightness(1.08); transform: translateY(-1px); }
+.ig-btn.grad { background: var(--ig) !important; }
+.ig-chip { background: #efefef !important; color: var(--ink) !important; border: none !important; border-radius: 999px !important;
+  font-size: 15px !important; font-weight: 600 !important; padding: 8px 14px !important; min-height: 0 !important; white-space: normal !important; }
+.ig-chip:hover { background: #e3e3e3 !important; }
+.ig-chips { gap: 8px !important; flex-wrap: wrap !important; }
+
+/* stories */
+.ig-stories { display: flex; gap: 16px; overflow-x: auto; padding: 14px 6px 10px; scrollbar-width: none; }
+.ig-stories::-webkit-scrollbar { display: none; }
+.ig-story { display: flex; flex-direction: column; align-items: center; gap: 6px; background: none; border: none; cursor: pointer; width: 84px; flex: none; }
+.ig-story .lbl { font-size: 13px; color: var(--ink-2); max-width: 84px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ig-stories-empty { color: var(--ink-3); font-size: 15px; padding: 10px; }
+.ig-av { position: relative; display: inline-grid; place-items: center; width: 42px; height: 42px; flex: none; }
+.ig-av .ring { position: absolute; inset: 0; border-radius: 50%; background: var(--ig); }
+.ig-av .face { position: relative; width: calc(100% - 6px); height: calc(100% - 6px); border-radius: 50%; border: 2.5px solid #fff;
+  display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 15px; }
+.ig-av.lg { width: 74px; height: 74px; } .ig-av.lg .face { font-size: 26px; border-width: 3px; }
+.ig-av.sm { width: 32px; height: 32px; } .ig-av.sm .face { font-size: 12px; border-width: 2px; }
+.ig-story.seen .ring { background: #c7c7c7; }
+.ig-story:hover .ig-av { transform: scale(1.05); transition: transform .3s cubic-bezier(.22,1,.36,1); }
+
+/* posts */
+.ig-post { background: var(--card); border: 1px solid var(--line); border-radius: 14px; margin: 0 0 22px; overflow: hidden;
+  animation: ig-up .5s cubic-bezier(.22,1,.36,1) both; }
+.ig-post-h { display: flex; align-items: center; gap: 10px; padding: 12px 14px; }
+.ig-post-h .u { font-weight: 700; font-size: 16px; } .ig-post-h .s { font-size: 13px; color: var(--ink-3); }
+.ig-media { position: relative; aspect-ratio: 4 / 5; display: grid; place-items: center; padding: 34px; color: #fff; cursor: pointer;
+  user-select: none; overflow: hidden; }
+.ig-media .q { font-size: clamp(24px, 3.2vw, 34px); font-weight: 800; line-height: 1.25; text-align: center; text-shadow: 0 2px 18px rgba(0,0,0,.25); }
+.ig-media .hint { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 8px;
+  font-size: 14px; font-weight: 600; background: rgba(0,0,0,.35); padding: 8px 14px; border-radius: 999px; white-space: nowrap; }
+.ig-media .hint .ig-ic { width: 18px; height: 18px; }
+.ig-media .burst { position: absolute; inset: 0; display: grid; place-items: center; opacity: 0; pointer-events: none; background: rgba(0,0,0,.18); }
+.ig-post.revealed .ig-media .burst { opacity: 1; }
+.ig-post.revealed .ig-media .hint, .ig-post.revealed .ig-reveal { display: none; }
+.ig-post.popping .burst .ig-sticker { animation: ig-burst .8s cubic-bezier(.2,1.5,.4,1) both; }
+@keyframes ig-burst { 0% { transform: scale(0) rotate(-30deg); } 60% { transform: scale(1.15) rotate(-6deg); } 100% { transform: scale(1) rotate(-6deg); } }
+.ig-post.popping .burst::after { content: ''; position: absolute; width: 60%; aspect-ratio: 1; border-radius: 50%; border: 6px solid rgba(255,255,255,.85);
+  animation: ig-ring .8s ease-out both; }
+@keyframes ig-ring { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.4); opacity: 0; } }
+.ig-after { display: none; }
+.ig-post.revealed .ig-after { display: block; animation: ig-up .45s cubic-bezier(.22,1,.36,1) both; }
+.ig-actions { display: flex; align-items: center; gap: 4px; padding: 8px 8px 2px; }
+.ig-act { background: none; border: none; padding: 6px; cursor: pointer; color: var(--ink); border-radius: 8px; }
+.ig-act:hover { color: #6b6b6b; }
+.ig-act.like.on { color: #ed4956; } .ig-act.like.on svg { fill: #ed4956; }
+.ig-act.save { margin-left: auto; } .ig-act.save.on svg { fill: var(--ink); }
+.ig-reveal { display: inline-flex; align-items: center; gap: 6px; margin-left: 6px; background: var(--ig); color: #fff; border: none;
+  border-radius: 999px; padding: 8px 14px; font-weight: 700; font-size: 14px; cursor: pointer; }
+.ig-reveal .ig-ic { width: 18px; height: 18px; }
+.ig-cap { padding: 6px 14px 4px; font-size: 16px; line-height: 1.5; }
+.ig-cap .tag { color: #00376b; }
+.ig-comments { padding: 2px 14px 14px; font-size: 15px; }
+.ig-comments summary { color: var(--ink-3); cursor: pointer; padding: 4px 0; }
+.ig-comments.none { color: var(--ink-3); }
+.ig-ev { padding: 8px 0; border-bottom: 1px solid #efefef; }
+.ig-ev:last-child { border-bottom: none; }
+.ig-ev-h { font-size: 13px; color: var(--ink-3); display: flex; gap: 6px; flex-wrap: wrap; } .ig-ev-h .sim { margin-left: auto; }
+.ig-ev-t { font-size: 15px; line-height: 1.5; margin-top: 3px; }
+.ig-ev-tr { font-size: 14px; color: var(--ink-2); margin-top: 4px; padding-left: 10px; border-left: 3px solid #e6683c; }
+
+/* sticker (the verdict) */
+.ig-sticker { display: inline-flex; flex-direction: column; align-items: center; background: #fff; color: var(--vc); border-radius: 16px;
+  padding: 8px 14px; box-shadow: 0 10px 24px rgba(0,0,0,.22); border: 3px solid var(--vc); line-height: 1.05; transform: rotate(-4deg); }
+.ig-sticker .i { font-size: 20px; font-weight: 900; } .ig-sticker .w { font-weight: 900; letter-spacing: .5px; font-size: 16px; }
+.ig-sticker .p { font-size: 12px; font-weight: 600; color: var(--ink-2); margin-top: 3px; }
+.ig-sticker.big { padding: 16px 26px; border-width: 5px; border-radius: 22px; transform: rotate(-6deg); }
+.ig-sticker.big .i { font-size: 44px; } .ig-sticker.big .w { font-size: 30px; } .ig-sticker.big .p { font-size: 17px; }
+.ig-sticker.small { flex-direction: row; gap: 6px; padding: 4px 10px; border-width: 2px; border-radius: 10px; transform: none; box-shadow: none; }
+.ig-sticker.small .p { display: none; } .ig-sticker.small .w { font-size: 13px; } .ig-sticker.small .i { font-size: 14px; }
+
+/* confidence meter + 4-language row */
+.ig-meter { padding: 6px 14px 8px; }
+.ig-meter .t { display: flex; justify-content: space-between; font-size: 14px; color: var(--ink-2); }
+.ig-meter .t b { font-size: 18px; color: var(--vc, var(--ink)); }
+.ig-meter .bar { position: relative; height: 10px; background: #efefef; border-radius: 999px; margin-top: 6px; }
+.ig-meter .bar i { display: block; height: 100%; border-radius: 999px; background: var(--vc, #8e8e8e); }
+.ig-meter .bar u { position: absolute; top: -4px; width: 3px; height: 18px; background: var(--ink); border-radius: 2px; }
+.ig-meter .n { font-size: 13px; color: var(--ink-3); margin-top: 6px; }
+.ig-ml-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 4px 14px 10px; }
+.ig-ml { border: 1px solid var(--line); border-radius: 12px; padding: 8px; text-align: center; }
+.ig-ml .l { font-size: 12px; color: var(--ink-3); } .ig-ml .w { font-size: 13px; font-weight: 800; color: var(--vc); margin-top: 3px; }
+.ig-ml .c { font-size: 12px; color: var(--ink-2); margin-top: 3px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+/* archive post */
+.ig-kb { margin: 0 14px; padding: 18px; border-radius: 14px; background: #f7f7f7; border: 1px solid #efefef; }
+.ig-kb .k { font-weight: 800; font-size: 18px; margin-bottom: 6px; } .ig-kb .x { font-size: 16px; line-height: 1.55; color: var(--ink-2); }
+
+/* carousel (4-language test) */
+.ig-carousel { position: relative; }
+.ig-carousel .track { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; }
+.ig-carousel .track::-webkit-scrollbar { display: none; }
+.ig-slide { flex: 0 0 100%; scroll-snap-align: start; aspect-ratio: 4 / 5; padding: 28px; color: #fff; display: flex; flex-direction: column; gap: 14px; justify-content: center; }
+.ig-slide .lng { font-size: 15px; font-weight: 700; opacity: .9; text-transform: uppercase; letter-spacing: 1px; }
+.ig-slide .q { font-size: clamp(22px, 2.8vw, 30px); font-weight: 800; line-height: 1.3; }
+.ig-slide .vs { background: rgba(255,255,255,.95); color: var(--ink); border-radius: 14px; padding: 12px; display: grid; gap: 8px; }
+.ig-slide .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 15px; }
+.ig-slide .who { width: 86px; font-size: 13px; color: var(--ink-3); font-weight: 600; }
+.ig-slide .ok { color: #16a34a; font-weight: 700; font-size: 13px; } .ig-slide .flip { color: #fff; background: #dc2626; border-radius: 6px; padding: 1px 6px; font-weight: 700; font-size: 13px; }
+.ig-slide .ref { color: var(--ink-3); font-size: 13px; font-weight: 600; } .ig-slide .cf { font-size: 13px; color: var(--ink-3); }
+.ig-carousel .dots { position: absolute; bottom: 12px; left: 0; right: 0; display: flex; justify-content: center; gap: 6px; }
+.ig-carousel .dots i { width: 8px; height: 8px; border-radius: 50%; background: rgba(255,255,255,.55); cursor: pointer; transition: all .3s ease; }
+.ig-carousel .dots i.on { background: #fff; width: 20px; border-radius: 6px; }
+.ig-score { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 10px 14px; }
+.ig-score div { border: 1px solid var(--line); border-radius: 12px; padding: 10px; text-align: center; }
+.ig-score b { font-size: 26px; font-weight: 800; display: block; } .ig-score span { font-size: 13px; color: var(--ink-3); }
+
+/* translate */
+.ig-tr-out .h { font-size: 13px; color: var(--ink-3); font-weight: 700; text-transform: uppercase; letter-spacing: .6px; }
+.ig-tr-out .o { font-size: 24px; font-weight: 800; line-height: 1.35; margin: 8px 0; }
+.ig-tr-out .src { font-size: 15px; color: var(--ink-2); } .ig-tr-out .f { font-size: 13px; color: var(--ink-3); margin-top: 8px; }
+.ig-radio, .ig-radio * { background-color: transparent !important; }
+.ig-radio label { background: #efefef !important; border: none !important; border-radius: 999px !important; padding: 8px 14px !important;
+  font-size: 15px !important; font-weight: 600 !important; cursor: pointer; }
+.ig-radio label.selected, .ig-radio label:has(input:checked) { background: var(--ink) !important; color: #fff !important; }
+.ig-radio label.selected *, .ig-radio label:has(input:checked) * { color: #fff !important; }
+.ig-radio input[type=radio] { display: none !important; }
+
+/* messages */
+.ig-chat-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.ig-chat-head b { font-size: 17px; } .ig-chat-head span { font-size: 13px; color: #16a34a; }
+.ig-chat-scroll { height: 58vh; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; scroll-behavior: smooth; }
+.ig-msg { display: flex; gap: 8px; align-items: flex-end; animation: ig-up .4s cubic-bezier(.22,1,.36,1) both; }
+.ig-msg .b { max-width: 82%; padding: 10px 14px; border-radius: 22px; font-size: 16px; line-height: 1.45; }
+.ig-msg.me { justify-content: flex-end; }
+.ig-msg.me .b { background: linear-gradient(135deg,#7638fa,#a238ff 50%,#ff0069); color: #fff; border-bottom-right-radius: 6px; }
+.ig-msg.bot .b { background: #efefef; color: var(--ink); border-bottom-left-radius: 6px; }
+.ig-msg.bot .top { margin: 4px 0 8px; } .ig-msg.bot .s { margin-bottom: 4px; }
+.ig-msg.bot .ig-meter, .ig-msg.bot .ig-ml-row { padding-left: 0; padding-right: 0; }
+.ig-msg .ev { display: grid; gap: 6px; margin: 6px 0; } .ig-msg .chip { background: #fff; border-radius: 12px; padding: 8px 10px; font-size: 14px; }
+.ig-msg .chip b { display: block; font-size: 12px; color: var(--ink-3); }
+
+/* right sidebar */
+.ig-profile { display: flex; align-items: center; gap: 12px; padding: 8px 0 14px; }
+.ig-profile .u { font-weight: 800; font-size: 17px; } .ig-profile .s { color: var(--ink-3); font-size: 14px; }
+.ig-legend { display: grid; gap: 8px; } .ig-legend div { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--ink-2); }
+.ig-side-h { font-weight: 700; color: var(--ink-3); font-size: 14px; margin: 12px 0 8px; }
+.ig-models { font-size: 13px; color: var(--ink-3); line-height: 1.6; margin-top: 12px; }
+
+/* stories viewer */
+.ig-viewer { position: fixed; inset: 0; z-index: 150; background: #1a1a1a; display: none; place-items: center; }
+.ig-viewer.open { display: grid; animation: ig-fade .3s ease both; }
+@keyframes ig-fade { from { opacity: 0; } to { opacity: 1; } }
+.ig-viewer .box { position: relative; width: min(440px, 100vw); height: min(780px, 100vh); border-radius: 14px; overflow: hidden;
+  background: var(--grad); color: #fff; display: flex; flex-direction: column; }
+.ig-viewer .bars { display: flex; gap: 4px; padding: 10px 10px 0; } .ig-viewer .bars i { flex: 1; height: 3px; background: rgba(255,255,255,.35); border-radius: 3px; overflow: hidden; }
+.ig-viewer .bars b { display: block; height: 100%; background: #fff; }
+.ig-viewer .head { display: flex; align-items: center; gap: 10px; padding: 10px 12px; font-size: 15px; } .ig-viewer .head span:last-child { opacity: .85; }
+.ig-viewer .stage { flex: 1; display: grid; place-items: center; padding: 18px 22px 40px; }
+.ig-viewer .ig-viewer-x { position: absolute; top: 34px; right: 10px; z-index: 3; background: none; border: none; color: #fff; font-size: 34px; cursor: pointer; }
+.ig-viewer .tapL, .ig-viewer .tapR { position: absolute; top: 70px; bottom: 0; width: 30%; z-index: 2; cursor: pointer; }
+.ig-viewer .tapL { left: 0; } .ig-viewer .tapR { right: 0; }
+.ig-viewer .sl { width: 100%; text-align: center; display: grid; gap: 14px; justify-items: center; }
+.ig-viewer .k { font-size: 14px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; opacity: .9; }
+.ig-viewer .k2 { font-size: 14px; opacity: .8; }
+.ig-viewer .claim .q { font-size: 30px; font-weight: 800; line-height: 1.3; }
+.ig-viewer .verdict .s { font-size: 19px; font-weight: 600; max-width: 340px; } .ig-viewer .verdict .c { font-size: 34px; font-weight: 800; }
+.ig-viewer .evidence .e { background: rgba(255,255,255,.95); color: var(--ink); border-radius: 14px; padding: 10px 12px; text-align: left; width: 100%; font-size: 15px; line-height: 1.45; }
+.ig-viewer .evidence .e b { font-size: 12px; color: var(--ink-3); } .ig-viewer .evidence .e span { font-size: 12px; color: var(--ink-3); float: right; }
+.ig-viewer .langs .r { background: rgba(255,255,255,.95); color: var(--ink); border-radius: 14px; padding: 8px 12px; width: 100%; display: grid; gap: 4px; justify-items: start; text-align: left; }
+.ig-viewer .langs .n { font-size: 12px; font-weight: 700; color: var(--ink-3); } .ig-viewer .langs .q { font-size: 15px; }
+.ig-toast { position: fixed; bottom: 90px; left: 50%; transform: translateX(-50%); background: #262626; color: #fff; padding: 10px 18px;
+  border-radius: 10px; font-size: 15px; z-index: 160; transition: opacity .4s ease; } .ig-toast.out { opacity: 0; }
+
+
+/* ---------- beat Gradio's default prose / button styles ---------- */
+.ig-nav a, .ig-nav a * { text-decoration: none !important; color: var(--ink) !important; }
+.ig-story, .ig-story:hover { background: none !important; border: none !important; box-shadow: none !important; padding: 0 !important; }
+.ig-verified { display: inline-block !important; width: 15px !important; height: 15px !important; }
+.ig-post-h .u, .ig-profile .u, .ig-chat-head b { white-space: nowrap; }
+.ig-media .q, .ig-media .hint, .ig-media .hint *, .ig-slide .q, .ig-slide .lng, .ig-viewer, .ig-viewer .head *, .ig-viewer .claim *,
+.ig-viewer .verdict .s, .ig-viewer .verdict .c, .ig-viewer .k, .ig-viewer .k2, .ig-msg.me .b, .ig-btn, .ig-reveal, .ig-reveal *,
+.ig-av .face, .ig-splash .mark { color: #fff !important; }
+.ig-slide .vs, .ig-slide .vs *:not(.ig-sticker):not(.ig-sticker *):not(.ok):not(.flip) { color: var(--ink) !important; }
+.ig-slide .vs .flip { color: #fff !important; } .ig-slide .vs .ok { color: #16a34a !important; }
+.ig-viewer .evidence .e, .ig-viewer .langs .r { color: var(--ink) !important; }
+.ig-viewer .evidence .e *, .ig-viewer .langs .r *:not(.ig-sticker):not(.ig-sticker *) { color: inherit; }
+.ig-sticker { color: var(--vc) !important; } .ig-sticker .w, .ig-sticker .i { color: var(--vc) !important; } .ig-sticker .p { color: var(--ink-2) !important; }
+.ig-media .q { font-family: var(--font) !important; }
+
+/* ---------- Dark mode (Instagram-style black theme) ---------- */
+body.ig-dark { --ink:#f5f5f5; --ink-2:#d4d4d4; --ink-3:#a8a8a8; --line:#262626; --bg:#000; --card:#000; }
+body.ig-dark, body.ig-dark gradio-app { background: #000 !important; }
+body.ig-dark .gradio-container { --body-text-color:#f5f5f5; --body-text-color-subdued:#a8a8a8; --background-fill-primary:#121212;
+  --border-color-primary:#262626; --input-background-fill:#121212; --input-border-color:#363636; --block-label-text-color:#a8a8a8;
+  --block-title-text-color:#f5f5f5; --block-info-text-color:#a8a8a8; color: #f5f5f5; }
+body.ig-dark .ig-composer textarea, body.ig-dark .ig-chat-in textarea, body.ig-dark .ig-input textarea { background: #121212 !important; color: #f5f5f5 !important; border-color: #363636 !important; }
+body.ig-dark .ig-chip, body.ig-dark .ig-radio label { background: #262626 !important; color: #f5f5f5 !important; }
+body.ig-dark .ig-chip:hover { background: #363636 !important; }
+body.ig-dark .ig-radio label.selected, body.ig-dark .ig-radio label:has(input:checked) { background: #f5f5f5 !important; }
+body.ig-dark .ig-radio label.selected *, body.ig-dark .ig-radio label:has(input:checked) * { color: #000 !important; }
+body.ig-dark .ig-nav a:hover { background: #1a1a1a; }
+body.ig-dark .ig-msg.bot .b { background: #262626; }
+body.ig-dark .ig-msg .chip { background: #121212; }
+body.ig-dark .ig-kb { background: #121212; border-color: #262626; }
+body.ig-dark .ig-meter .bar { background: #262626; }
+body.ig-dark .ig-ev { border-color: #262626; }
+body.ig-dark .ig-cap .tag { color: #e0f1ff; }
+body.ig-dark .ig-av .face { border-color: #000; }
+body.ig-dark .ig-sticker { background: #fff; }
+body.ig-dark .ig-slide .vs { background: rgba(18,18,18,.95); }
+body.ig-dark .ig-slide .vs, body.ig-dark .ig-slide .vs *:not(.ig-sticker):not(.ig-sticker *):not(.ok):not(.flip) { color: #f5f5f5 !important; }
+body.ig-dark .ig-splash { background: #000; } body.ig-dark .ig-splash .name { color: #f5f5f5; }
+body.ig-dark .ig-toast { background: #f5f5f5; color: #000; }
+body.ig-dark label, body.ig-dark .label-wrap, body.ig-dark .label-wrap * { color: #f5f5f5 !important; }
+.ig-theme { margin-top: 10px; }
+body, .ig-post, .ig-card, .ig-nav a, .ig-chip { transition: background-color .35s ease, color .35s ease, border-color .35s ease; }
+@media (max-width: 1000px) { body.ig-dark .ig-left { background: #000 !important; border-color: #262626; } .ig-theme { margin-top: 0; } }
+
+/* ---------- endless feed ---------- */
+.ig-post.ig-pending { display: none !important; }
+.ig-sentinel { height: 64px; display: grid; place-items: center; }
+.ig-sentinel.done { display: none; }
+.ig-spin { width: 30px; height: 30px; border-radius: 50%; border: 3px solid var(--line); border-top-color: var(--ink-3); opacity: 0; }
+.ig-sentinel.busy .ig-spin { opacity: 1; animation: ig-rot .8s linear infinite; }
+@keyframes ig-rot { to { transform: rotate(360deg); } }
+.ig-caught { display: none; text-align: center; padding: 28px 10px 40px; color: var(--ink-3); }
+.ig-caught.show { display: grid; justify-items: center; gap: 6px; animation: ig-up .5s cubic-bezier(.22,1,.36,1) both; }
+.ig-caught .ig-ic { width: 58px; height: 58px; padding: 12px; border-radius: 50%; border: 2px solid transparent;
+  background: linear-gradient(var(--bg), var(--bg)) padding-box, var(--ig) border-box; color: var(--ink); }
+.ig-caught b { color: var(--ink); font-size: 20px; } .ig-caught span { font-size: 15px; }
+
+/* ---------- profile sign-in ---------- */
+.ig-me { margin-top: 2px; }
+.ig-me-av { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; font-size: 14px; flex: none;
+  background: #dbdbdb; color: #fff !important; }
+.ig-me-av.on { background: var(--ig); }
+.ig-hello { font-size: 15px; font-weight: 600; color: var(--ink-3); min-height: 0; }
+.ig-by { font-size: 13px; color: var(--ink-2); font-weight: 600; }
+.ig-gate { position: fixed; inset: 0; z-index: 180; background: rgba(0,0,0,.55); display: none; place-items: center; padding: 16px; }
+.ig-gate.open { display: grid; animation: ig-fade .3s ease both; }
+.ig-gate .card { width: min(380px, 100%); background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 26px 26px 20px;
+  display: grid; gap: 10px; text-align: center; animation: ig-pop .45s cubic-bezier(.22,1.3,.36,1) both; }
+.ig-gate .ig-logo { padding: 0 0 4px; color: var(--ink); }
+.ig-gate .lead { color: var(--ink-3); font-size: 15px; margin: 0 0 6px; }
+.ig-gate .nm { font: inherit; font-size: 17px; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+.ig-gate .nm.err { border-color: #ed4956; animation: ig-shake .4s ease; }
+@keyframes ig-shake { 25% { transform: translateX(-6px); } 75% { transform: translateX(6px); } }
+.ig-gate .lbl { font-size: 13px; color: var(--ink-3); text-align: left; margin-top: 4px; }
+.ig-gate .langs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.ig-gate .langs button { font: inherit; font-size: 15px; font-weight: 600; padding: 9px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--card); color: var(--ink); cursor: pointer; }
+.ig-gate .langs button.on { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.ig-gate .go { font: inherit; font-weight: 700; font-size: 16px; padding: 12px; border: none; border-radius: 10px; background: var(--ig); color: #fff; cursor: pointer; margin-top: 6px; }
+.ig-gate .guest, .ig-gate .out { font: inherit; font-size: 15px; font-weight: 600; background: none; border: none; color: var(--blue); cursor: pointer; padding: 4px; }
+.ig-gate .out { display: none; color: #ed4956; } .ig-gate.signed .out { display: block; } .ig-gate.signed .guest { display: none; }
+.ig-gate .note { font-size: 12px; color: var(--ink-3); margin: 4px 0 0; }
+
+/* ---------- action icons without Gradio's button chrome; chat 4-language row in 2 columns ---------- */
+.ig-act, .ig-act:hover { background: none !important; box-shadow: none !important; border: none !important; min-width: 0 !important; }
+.ig-msg .ig-ml-row { grid-template-columns: 1fr 1fr; }
+.ig-kb + .ig-actions { padding-top: 6px; }
+
+/* ---------- profile page ---------- */
+.ig-prof-head { display: flex; align-items: center; gap: 28px; padding: 18px 8px 8px; }
+.ig-prof-av { position: relative; width: 120px; height: 120px; flex: none; display: grid; place-items: center; }
+.ig-prof-av .ring { position: absolute; inset: 0; border-radius: 50%; background: var(--ig); }
+.ig-prof-av .face { position: relative; width: calc(100% - 8px); height: calc(100% - 8px); border-radius: 50%; border: 4px solid var(--bg);
+  background: linear-gradient(135deg,#4f5bd5,#962fbf 55%,#d62976); color: #fff !important; display: grid; place-items: center; font-size: 48px; font-weight: 800; }
+.ig-prof .nm { font-size: 24px; font-weight: 800; }
+.ig-prof .stats { display: flex; gap: 22px; margin: 8px 0 4px; font-size: 16px; } .ig-prof .stats b { font-weight: 800; }
+.ig-prof .lang { color: var(--ink-3); font-size: 15px; }
+.ig-prof-btn { font: inherit; font-weight: 700; font-size: 15px; padding: 8px 18px; border-radius: 10px; border: none; background: #efefef; color: var(--ink); cursor: pointer; margin-top: 10px; }
+body.ig-dark .ig-prof-btn { background: #262626; }
+.ig-prof-empty { text-align: center; } .ig-prof-empty .ig-prof-btn { background: var(--blue); color: #fff; }
+.ig-hls { display: flex; gap: 18px; overflow-x: auto; padding: 18px 8px 14px; scrollbar-width: none; }
+.ig-hls::-webkit-scrollbar { display: none; }
+.ig-hl { display: grid; justify-items: center; gap: 6px; background: none !important; border: none !important; cursor: pointer; flex: none; width: 80px; position: relative; padding: 0 !important; }
+.ig-hl .ring { width: 72px; height: 72px; border-radius: 50%; display: block; opacity: .95; }
+.ig-hl .face { position: absolute; top: 4px; width: 64px; height: 64px; border-radius: 50%; background: var(--bg); border: 3px solid var(--bg);
+  display: grid; place-items: center; font-weight: 800; font-size: 22px; color: var(--ink); box-shadow: inset 0 0 0 1px var(--line); }
+.ig-hl .lbl { font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+.ig-hl:hover .ring { transform: scale(1.05); transition: transform .3s cubic-bezier(.22,1,.36,1); }
+.ig-hl-empty, .ig-grid-empty { color: var(--ink-3); font-size: 15px; }
+.ig-tabs { border-top: 1px solid var(--line); display: flex; justify-content: center; }
+.ig-tabs span { font-size: 13px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; padding: 12px; border-top: 1px solid var(--ink); margin-top: -1px; }
+.ig-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+.ig-grid-empty { grid-column: 1 / -1; display: grid; justify-items: center; gap: 6px; padding: 40px 10px; text-align: center; }
+.ig-grid-empty svg { width: 54px; height: 54px; color: var(--ink); } .ig-grid-empty b { color: var(--ink); font-size: 20px; }
+.ig-tile { position: relative; aspect-ratio: 1; border: none !important; padding: 10px !important; cursor: pointer; overflow: hidden; border-radius: 4px !important;
+  display: grid; align-content: center; text-align: center; color: #fff !important; background: #8e8e8e !important; }
+.ig-tile .g { position: absolute; inset: 0; } .ig-tile .g-en { background: linear-gradient(135deg,#4f5bd5,#962fbf 55%,#d62976); }
+.ig-tile .g-hi { background: linear-gradient(135deg,#f58529,#dd2a7b 60%,#8134af); } .ig-tile .g-ar { background: linear-gradient(135deg,#0f9b8e,#2a6fdb 60%,#5b3cc4); }
+.ig-tile .g-ru { background: linear-gradient(135deg,#e53935,#d81b60 50%,#6a1b9a); }
+.ig-tile .t { position: relative; font-size: 14px; font-weight: 700; line-height: 1.3; color: #fff !important; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.ig-tile .v { position: absolute; left: 8px; bottom: 8px; background: #fff; color: var(--vc) !important; font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 6px; }
+.ig-tile:hover::after { content: ''; position: absolute; inset: 0; background: rgba(0,0,0,.2); }
+.ig-modal { position: fixed; inset: 0; z-index: 170; background: rgba(0,0,0,.65); display: none; place-items: center; padding: 20px; overflow-y: auto; }
+.ig-modal.open { display: grid; animation: ig-fade .25s ease both; }
+.ig-modal .inner { width: min(520px, 100%); max-height: 92vh; overflow-y: auto; border-radius: 14px; }
+.ig-modal .inner .ig-post { margin: 0; }
+.ig-modal .ig-modal-x { position: fixed; top: 14px; right: 18px; background: none; border: none; color: #fff; font-size: 40px; cursor: pointer; }
+@media (max-width: 1000px) { .ig-prof-head { gap: 16px; } .ig-prof-av { width: 86px; height: 86px; } .ig-prof-av .face { font-size: 34px; } }
+
+/* opening screen: the name must read clearly on white and on black */
+.ig-splash .name { background: var(--ig); -webkit-background-clip: text; background-clip: text; color: transparent !important;
+  -webkit-text-fill-color: transparent; font-size: 56px !important; line-height: 1.2; padding: 0 6px; }
+.ig-splash .from { color: #555 !important; font-size: 16px !important; font-weight: 600; }
+body.ig-dark .ig-splash .from { color: #bdbdbd !important; }
+
+/* right sidebar: no stray scrollbars, tidy Settings panel in both themes */
+.ig-right, .ig-right * { overflow-x: hidden !important; scrollbar-width: none; }
+.ig-right ::-webkit-scrollbar { display: none; }
+.ig-right .label-wrap { padding: 6px 0 !important; }
+body.ig-dark .ig-right input[type=number] { background: #121212 !important; color: #f5f5f5 !important; border-color: #363636 !important; }
+
+/* ---------- Arabic interface reads right-to-left ---------- */
+body.ig-lang-ar .ig-card, body.ig-lang-ar .ig-cap, body.ig-lang-ar .ig-meter, body.ig-lang-ar .ig-side-h, body.ig-lang-ar .ig-legend,
+body.ig-lang-ar .ig-profile, body.ig-lang-ar .ig-prof .meta, body.ig-lang-ar .ig-gate .card, body.ig-lang-ar .ig-caught,
+body.ig-lang-ar .ig-comments summary, body.ig-lang-ar .ig-post-h .s { direction: rtl; text-align: right; }
+body.ig-lang-ar .ig-gate .card, body.ig-lang-ar .ig-caught { text-align: center; }
+.ig-prof .stats i { font-style: normal; }
+
+/* example chips keep each claim's own reading direction even in the Arabic interface */
+.ig-chip, .ig-story .lbl, .ig-media .q, .ig-tile .t, .ig-hl .lbl { unicode-bidi: plaintext; }
+body.ig-lang-ar .ig-chips { direction: ltr; }
+/* phones: bottom tab bar, single column */
+@media (max-width: 1000px) {
+  .ig-shell { flex-direction: column !important; }
+  .ig-right { display: none !important; }
+  .ig-left { position: fixed !important; bottom: 0; left: 0; right: 0; top: auto; z-index: 100; max-width: none !important; background: #fff;
+    border-top: 1px solid var(--line); padding: 4px 8px !important; }
+  .ig-logo { display: none; }
+  .ig-nav { flex-direction: row; justify-content: space-around; }
+  .ig-nav a { flex-direction: column; gap: 2px; font-size: 11px; padding: 6px; }
+  .ig-center { max-width: 100% !important; }
+  .ig-ml-row { grid-template-columns: repeat(2, 1fr); }
+}
+
+/* ---------- slim left icon rail, always visible ---------- */
+.ig-left { position: fixed !important; left: 0; top: 0; bottom: 0; width: 76px !important; min-width: 76px !important;
+  max-width: 76px !important; z-index: 90; padding: 0 !important; background: var(--card) !important; border-right: 1px solid var(--line); }
+.gradio-container { padding-left: 100px !important; }
+.ig-rail { height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 22px 0 18px; }
+.ig-rail a { position: relative; width: 50px; height: 50px; display: grid; place-items: center; border-radius: 12px; cursor: pointer;
+  color: var(--ink) !important; text-decoration: none !important; transition: background .2s ease; }
+.ig-rail a:hover { background: rgba(127,127,127,.13); }
+.ig-rail a .ig-ic { transition: transform .25s cubic-bezier(.22,1,.36,1); } .ig-rail a:hover .ig-ic { transform: scale(1.1); }
+.ig-rail a.on .ig-ic { stroke-width: 2.7; }
+.ig-rail-logo .mk { width: 36px; height: 36px; border-radius: 11px; background: var(--ig); color: #fff !important; display: grid; place-items: center;
+  font-weight: 900; font-size: 20px; box-shadow: 0 6px 16px rgba(220,39,67,.35); }
+.ig-rail-main { display: flex; flex-direction: column; align-items: center; gap: 12px; margin-top: 44px; }
+.ig-rail-bottom { margin-top: auto; }
+.ig-rail .tip { position: absolute; left: 62px; top: 50%; white-space: nowrap; background: var(--ink); color: var(--bg) !important; font-size: 14px;
+  font-weight: 600; padding: 6px 11px; border-radius: 8px; opacity: 0; pointer-events: none; transform: translate(-6px, -50%);
+  transition: opacity .2s ease, transform .2s ease; z-index: 5; }
+.ig-rail a:hover .tip { opacity: 1; transform: translate(0, -50%); }
+.ig-rail .ig-me-av { width: 30px; height: 30px; font-size: 13px; }
+.ig-rail .ig-me.on .ig-me-av { outline: 2px solid var(--ink); outline-offset: 2px; }
+.ig-more-menu { position: fixed; left: 86px; bottom: 22px; background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: 0 12px 34px rgba(0,0,0,.22); padding: 8px; display: none; min-width: 240px; z-index: 96; }
+.ig-more-menu.open { display: grid; animation: ig-up .25s cubic-bezier(.22,1,.36,1) both; }
+.ig-more-menu a { width: auto; height: auto; display: flex; align-items: center; justify-content: flex-start; gap: 12px; padding: 12px 14px; font-size: 16px; }
+.ig-more-menu a span { color: var(--ink) !important; }
+body.ig-lang-ar .ig-more-menu a { direction: rtl; }
+@media (max-width: 1000px) {
+  .ig-left { top: auto !important; bottom: 0 !important; left: 0; right: 0; width: auto !important; max-width: none !important; height: 62px;
+    border-right: none; border-top: 1px solid var(--line); }
+  .gradio-container { padding-left: 12px !important; padding-right: 12px !important; padding-bottom: 84px !important; }
+  .ig-rail { flex-direction: row; height: 62px; padding: 0 6px; justify-content: space-around; }
+  .ig-rail-logo, .ig-rail .tip { display: none !important; }
+  .ig-rail-main { flex-direction: row; margin: 0; gap: 2px; flex: 1; justify-content: space-around; }
+  .ig-rail-bottom { margin: 0; }
+  .ig-rail a { width: 44px; height: 44px; }
+  .ig-more-menu { left: auto; right: 10px; bottom: 72px; }
+}
+
+.ig-reveal, .ig-reveal:hover { background: var(--ig) !important; color: #fff !important; opacity: 1 !important; border: none !important; }
+@media (max-width: 1000px) {
+  .ig-shell, .ig-center, .ig-view, .ig-card, .ig-post, .ig-stories { width: 100% !important; max-width: 100% !important; min-width: 0 !important; box-sizing: border-box; }
+  .ig-shell > * { min-width: 0 !important; }
+  .ig-media .q { font-size: 22px; } .ig-media { padding: 22px; }
+}
+
+@media (max-width: 1000px) {
+  html, body { overflow-x: hidden !important; }
+  .gradio-container, .gradio-container .main, .gradio-container .app, .gradio-container .wrap, .gradio-container .contain,
+  .gradio-container .fillable { width: 100% !important; max-width: 100vw !important; min-width: 0 !important; box-sizing: border-box !important; }
+  .gradio-container .main, .gradio-container .app, .gradio-container .wrap, .gradio-container .contain { padding-left: 0 !important; padding-right: 0 !important; }
+}
+
+/* =====================================================================
+   BENTO POP THEME — bold colour tiles, chunky type, playful motion
+   ===================================================================== */
+:root { --bx-lime:#6c4cff; --bx-pink:#ff5ca8; --bx-blue:#3d5afe; --bx-orange:#ff8a00; --bx-mint:#10b981; --bx-lav:#b69cff; --bx-sun:#ffd23f;
+  --ig: linear-gradient(135deg,#3d5afe,#ff5ca8); --bg:#f4f2ec; --card:#ffffff; --line:#e6e2d6;
+  --font: 'Space Grotesk','Inter','Noto Sans Devanagari','Noto Sans Arabic',system-ui,sans-serif; }
+body.ig-dark { --bg:#0e0e10; --card:#19191d; --line:#2b2b31; }
+body, gradio-app { background: var(--bg) !important; }
+.gradio-container, .gradio-container * { font-family: var(--font); }
+.gradio-container .ig-kb .x, .gradio-container .ig-ev-t, .gradio-container .ig-msg .b { font-family: 'Inter','Noto Sans Devanagari','Noto Sans Arabic',system-ui,sans-serif; }
+
+/* splash: tiles snap together */
+.ig-splash { background: var(--bg) !important; }
+.ig-splash .logo { display: none; }
+.bx-tiles { display: grid; grid-template-columns: 58px 58px; gap: 8px; }
+.bx-tiles i { width: 58px; height: 58px; border-radius: 18px; display: grid; place-items: center; font-style: normal; font-weight: 700;
+  font-size: 24px; color: #111; animation: bx-in .7s cubic-bezier(.2,1.6,.4,1) both; }
+.bx-tiles i:nth-child(1) { background: var(--bx-lime); --fx: -120px; --fy: -80px; }
+.bx-tiles i:nth-child(2) { background: var(--bx-pink); --fx: 120px; --fy: -80px; animation-delay: .08s; }
+.bx-tiles i:nth-child(3) { background: var(--bx-sun); --fx: -120px; --fy: 80px; animation-delay: .16s; }
+.bx-tiles i:nth-child(4) { background: var(--bx-lav); --fx: 120px; --fy: 80px; animation-delay: .24s; }
+@keyframes bx-in { from { transform: translate(var(--fx), var(--fy)) rotate(-25deg) scale(.4); opacity: 0; } to { transform: none; opacity: 1; } }
+.ig-splash .name { background: none !important; -webkit-text-fill-color: currentColor !important; color: var(--ink) !important;
+  font-family: var(--font) !important; font-weight: 700; font-size: 54px !important; letter-spacing: -2px; margin-top: 14px; }
+.ig-splash .from { color: var(--ink-3) !important; }
+
+/* rail: floating black pill, lime for the active item */
+.ig-left { top: 16px !important; bottom: 16px !important; left: 16px !important; border-radius: 30px; border: none !important;
+  background: #111 !important; height: auto !important; box-shadow: 0 14px 40px rgba(0,0,0,.18); }
+.gradio-container { padding-left: 120px !important; }
+.ig-rail { height: calc(100vh - 32px); }
+.ig-rail a { color: #f5f5f5 !important; border-radius: 18px; }
+.ig-rail a:hover { background: rgba(255,255,255,.1); }
+.ig-rail a.on { background: var(--bx-lime); color: #111 !important; }
+.ig-rail-logo .mk { background: var(--bx-lime) !important; color: #111 !important; border-radius: 14px; box-shadow: none; }
+.ig-rail .tip { background: var(--bx-lime); color: #111 !important; }
+.ig-rail .ig-me-av { background: #3a3a40; } .ig-rail .ig-me-av.on { background: var(--bx-pink) !important; }
+.ig-more-menu { left: 104px; border-radius: 22px; border: none; }
+
+/* headings */
+.ig-h1 { font-size: clamp(42px, 5.2vw, 68px) !important; font-weight: 700 !important; letter-spacing: -2.5px; line-height: .95; margin: 4px 0 12px !important; }
+.ig-card { border: none !important; border-radius: 32px !important; padding: 24px !important; }
+
+/* the hero composer tile */
+.bx-hero { background: var(--bx-lime) !important; color: #111 !important; padding: 30px !important; }
+.bx-hero, .bx-hero * { color: #111 !important; }
+.bx-hero .ig-sub { font-size: 18px !important; opacity: .8; }
+.bx-hero .ig-hello { font-weight: 700; font-size: 16px; }
+.bx-hero textarea { background: #fff !important; border: 2.5px solid #111 !important; border-radius: 22px !important; font-size: 19px !important; color: #111 !important; }
+.bx-hero .ig-btn { background: #111 !important; color: var(--bx-lime) !important; border-radius: 20px !important; font-size: 19px !important; min-height: 56px; }
+.bx-hero .ig-btn:hover { transform: translateY(-2px) rotate(-.5deg); }
+.bx-hero .ig-chip { background: #fff !important; border: 2px solid #111 !important; color: #111 !important; border-radius: 16px !important; }
+.bx-hero .ig-chip:hover { background: var(--bx-pink) !important; }
+.ig-btn, .ig-btn.grad { background: #111 !important; color: var(--bx-lime) !important; border-radius: 18px !important; }
+body.ig-dark .ig-btn:not(.bx-hero .ig-btn) { background: var(--bx-lime) !important; color: #111 !important; }
+
+/* stories become rounded colour tiles */
+.ig-story .ig-av.lg { width: 86px; height: 86px; }
+.ig-story .ring { border-radius: 26px; background: #111; }
+.ig-story .face { border-radius: 22px; border: none !important; width: calc(100% - 8px); height: calc(100% - 8px); font-size: 30px !important; }
+.ig-story.seen .ring { background: var(--line); }
+.ig-story .lbl { font-weight: 600; }
+
+/* feed: bento mosaic */
+.bx-feed { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; grid-auto-flow: dense; margin-bottom: 16px; }
+.bx-feed > .ig-post { margin: 0 !important; border: none !important; border-radius: 30px !important; }
+.bx-feed > .ig-post:not(.kb) { grid-column: 1 / -1; }
+.ig-post { background: var(--card); }
+.ig-post-h .u, .ig-post .ig-verified, .ig-post-h .ig-av { display: none !important; }
+.ig-post-h { padding: 18px 22px 0 !important; }
+.ig-post-h .s { font-size: 13px !important; font-weight: 700; text-transform: uppercase; letter-spacing: 1.2px; color: var(--ink-3); }
+.ig-by { font-size: 13px; }
+.ig-media { aspect-ratio: 16 / 9 !important; margin: 12px 14px 0; border-radius: 24px; padding: 30px !important; place-items: end start !important; }
+.ig-media .q { font-size: clamp(26px, 3.2vw, 42px) !important; font-weight: 700 !important; letter-spacing: -1px; text-shadow: none !important; text-align: start !important; line-height: 1.1 !important; }
+.ig-media .hint { background: rgba(0,0,0,.55) !important; top: 18px; bottom: auto !important; left: auto !important; right: 18px; transform: none !important; }
+.ig-media .burst { background: rgba(255,255,255,.14) !important; place-items: center !important; }
+.ig-sticker.big { border-radius: 26px; border: 4px solid #111 !important; box-shadow: 7px 7px 0 #111 !important; transform: rotate(-4deg); }
+.ig-post.popping .burst .ig-sticker { animation: bx-slam .75s cubic-bezier(.2,1.6,.4,1) both !important; }
+@keyframes bx-slam { 0% { transform: translateY(-150%) rotate(-22deg) scale(1.3); opacity: 0; } 55% { transform: translateY(5%) rotate(-1deg) scale(.95); opacity: 1; }
+  78% { transform: translateY(-3%) rotate(-6deg); } 100% { transform: rotate(-4deg); } }
+.ig-post.popping .burst::after { border-radius: 26px !important; border-color: #111 !important; }
+.ig-reveal, .ig-reveal:hover { background: #111 !important; color: var(--bx-lime) !important; border-radius: 14px !important; }
+.ig-reveal .ig-ic, .ig-reveal span { color: var(--bx-lime) !important; }
+body.ig-dark .ig-reveal { background: var(--bx-lime) !important; } body.ig-dark .ig-reveal * { color: #111 !important; }
+.ig-actions { padding: 10px 14px 2px !important; }
+.ig-cap { padding: 6px 22px 4px !important; }
+.ig-meter, .ig-ml-row, .ig-comments { padding-left: 22px !important; padding-right: 22px !important; }
+.ig-meter .bar { height: 14px; border-radius: 999px; }
+.ig-ml { border-radius: 18px; border: 2px solid var(--line); }
+
+/* archive facts: pastel tiles, two per row */
+.bx-feed > .ig-post.kb { --bx-c: #e4f87a; background: var(--bx-c) !important; display: flex; flex-direction: column; min-height: 260px; }
+.bx-feed > .ig-post.kb:nth-of-type(5n+2) { --bx-c: #ffc4e0; }
+.bx-feed > .ig-post.kb:nth-of-type(5n+3) { --bx-c: #dcd2ff; }
+.bx-feed > .ig-post.kb:nth-of-type(5n+4) { --bx-c: #ffe68f; }
+.bx-feed > .ig-post.kb:nth-of-type(5n) { --bx-c: #b8f0d7; }
+.bx-feed > .ig-post.kb, .bx-feed > .ig-post.kb * { color: #111 !important; }
+.ig-post.kb .ig-kb { background: transparent !important; border: none !important; padding: 8px 22px 0 !important; margin: 0 !important; flex: 1; }
+.ig-post.kb .ig-kb .k { font-size: 24px; font-weight: 700; letter-spacing: -.5px; line-height: 1.1; margin-bottom: 8px; }
+.ig-post.kb .ig-kb .x { font-size: 15px !important; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
+.ig-post.kb .ig-cap { display: none; }
+.ig-post.kb .ig-post-h .s { color: rgba(0,0,0,.55) !important; }
+
+/* chat, gate, profile: rounder and bolder */
+.ig-msg .b { border-radius: 24px !important; }
+.ig-msg.me .b { background: var(--bx-blue) !important; }
+.ig-gate .card { border-radius: 32px; }
+.ig-gate .go { background: #111 !important; color: var(--bx-lime) !important; border-radius: 18px; }
+.ig-gate .langs button { border-radius: 16px; } .ig-gate .langs button.on { background: var(--bx-lime) !important; color: #111 !important; border-color: #111; }
+.ig-gate .ig-logo { font-family: var(--font) !important; font-weight: 700; letter-spacing: -1.5px; font-size: 38px; }
+.ig-prof-av .ring { background: var(--bx-lime) !important; border-radius: 40px; }
+.ig-prof-av .face { border-radius: 34px !important; background: linear-gradient(135deg,var(--bx-blue),var(--bx-pink)) !important; }
+.ig-tile { border-radius: 22px !important; }
+.ig-hl .ring { border-radius: 24px; } .ig-hl .face { border-radius: 20px; }
+.ig-carousel, .ig-slide { border-radius: 24px; }
+.ig-viewer .box { border-radius: 32px; }
+.ig-sticker.small { border-radius: 12px; }
+@media (max-width: 1000px) {
+  .ig-left { left: 10px !important; right: 10px !important; bottom: 10px !important; top: auto !important; height: 64px !important; border-radius: 22px; }
+  .gradio-container { padding-left: 12px !important; padding-bottom: 92px !important; }
+  .ig-more-menu { left: auto; right: 14px; bottom: 86px; }
+  .bx-feed { grid-template-columns: 1fr; }
+  .ig-media { aspect-ratio: 4 / 5 !important; }
+}
+
+/* bento fixes: rail icons always light on the black pill */
+.ig-left .ig-rail a, .ig-left .ig-rail a .ig-ic, .ig-left .ig-rail a span:not(.tip):not(.ig-me-av) { color: #f5f5f5 !important; }
+.ig-left .ig-rail a.on, .ig-left .ig-rail a.on .ig-ic { color: #111 !important; }
+.ig-left .ig-more-menu a, .ig-left .ig-more-menu a .ig-ic, .ig-left .ig-more-menu a span { color: var(--ink) !important; }
+/* hero tile keeps white inputs in both themes */
+body.ig-dark .bx-hero textarea { background: #fff !important; color: #111 !important; border-color: #111 !important; }
+body.ig-dark .bx-hero .ig-chip { background: #fff !important; color: #111 !important; }
+body.ig-dark .bx-hero .ig-chip:hover { background: var(--bx-pink) !important; }
+.ig-chip { direction: ltr !important; unicode-bidi: isolate !important; }
+/* right column as bento tiles */
+.ig-right .ig-profile { background: var(--bx-lav); border-radius: 28px; padding: 18px !important; }
+.ig-right .ig-profile, .ig-right .ig-profile * { color: #111 !important; }
+.ig-right .ig-verified { display: none !important; }
+.ig-right .ig-profile .ig-av .ring { border-radius: 22px; background: #111; }
+.ig-right .ig-profile .ig-av .face { border-radius: 18px; border: none; }
+.ig-right .ig-side-h { margin-top: 18px; font-size: 13px !important; text-transform: uppercase; letter-spacing: 1.2px; }
+.ig-right .ig-legend { background: var(--card); border-radius: 28px; padding: 16px; }
+
+/* rail icons: make the icon's inner paths follow the link colour (Gradio's prose rule was painting them dark) */
+.ig-left .ig-rail a .ig-ic, .ig-left .ig-rail a .ig-ic * { color: inherit !important; stroke: currentColor !important; }
+/* side tiles: beat the transparent .pv-bare child rule */
+.ig-right .pv-bare > .ig-profile { background: var(--bx-lav) !important; }
+.ig-right .pv-bare > .ig-legend { background: var(--card) !important; }
+
+/* ===== electric violet accent (replaces lime) ===== */
+.ig-left .ig-rail a.on, .ig-left .ig-rail a.on .ig-ic { color: #fff !important; }
+.ig-rail-logo .mk { color: #fff !important; }
+.ig-rail .tip { color: #fff !important; }
+.bx-hero { background: linear-gradient(135deg,#6c4cff 0%,#8a5cff 60%,#a66bff 100%) !important; }
+.bx-hero, .bx-hero * { color: #fff !important; }
+.bx-hero textarea { color: #111 !important; border-color: rgba(255,255,255,.0) !important; box-shadow: 0 8px 24px rgba(40,10,120,.25); }
+.bx-hero .ig-chip { color: #111 !important; border-color: transparent !important; background: rgba(255,255,255,.92) !important; }
+.bx-hero .ig-chip:hover { background: #fff !important; transform: translateY(-2px); }
+.bx-hero .ig-btn, body.ig-dark .bx-hero .ig-btn { background: #fff !important; color: #5a3bf0 !important; }
+.ig-btn, .ig-btn.grad, body.ig-dark .ig-btn:not(.bx-hero .ig-btn) { background: #6c4cff !important; color: #fff !important; }
+.ig-reveal, .ig-reveal:hover, body.ig-dark .ig-reveal { background: #6c4cff !important; }
+.ig-reveal .ig-ic, .ig-reveal span, body.ig-dark .ig-reveal * { color: #fff !important; }
+.ig-gate .go { background: #6c4cff !important; color: #fff !important; }
+.ig-gate .langs button.on { background: #6c4cff !important; color: #fff !important; border-color: #6c4cff !important; }
+.bx-tiles i:nth-child(1) { color: #fff; }
+.ig-prof-av .ring { background: #6c4cff !important; }
+
+/* ===== archive passages as full posts ===== */
+.bx-feed > .ig-post.kb { grid-column: 1 / -1; background: var(--card) !important; min-height: 0; display: block; }
+.bx-feed > .ig-post.kb, .bx-feed > .ig-post.kb * { color: var(--ink) !important; }
+.bx-feed > .ig-post.kb .ig-post-h .s, .bx-feed > .ig-post.kb .ig-post-h .s * { color: var(--ink-3) !important; }
+.bx-feed > .ig-post.kb .ig-kbm, .bx-feed > .ig-post.kb .ig-kbm * { color: #fff !important; }
+.bx-feed > .ig-post.kb .ig-cap .tag { color: #3d5afe !important; }
+.ig-post.kb .ig-cap { display: block !important; }
+.ig-kbm { position: relative; overflow: hidden; margin: 12px 14px 0; border-radius: 24px; padding: 30px; aspect-ratio: 16 / 9;
+  display: flex; flex-direction: column; justify-content: flex-end; gap: 10px; }
+.ig-kbm .gl { position: absolute; right: 18px; top: -10px; font-size: 170px; font-weight: 700; line-height: 1; opacity: .16; pointer-events: none; }
+.ig-kbm .kt { position: relative; font-size: clamp(28px, 3.4vw, 44px); font-weight: 700; letter-spacing: -1px; line-height: 1.05; }
+.ig-kbm .kx { position: relative; font-size: 17px; line-height: 1.45; opacity: .95; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.ig-post.kb .ig-kb { padding: 2px 22px 18px !important; margin: 0 !important; background: transparent !important; border: none !important; }
+.ig-post.kb .ig-kb .x { font-size: 15px !important; color: var(--ink-2) !important; -webkit-line-clamp: unset !important; display: block !important; }
+@media (max-width: 1000px) { .ig-kbm { aspect-ratio: 4 / 5; } }
+
+/* ===== verdict sticker never covers the claim: it slams into the card's top corner ===== */
+.ig-media { aspect-ratio: auto !important; min-height: 300px; }
+.ig-media .burst { inset: auto !important; top: 18px !important; right: 18px !important; left: auto !important; bottom: auto !important;
+  background: none !important; display: block !important; place-items: unset !important; }
+body.ig-lang-ar .ig-media .burst { right: auto !important; left: 18px !important; }
+.ig-post.revealed .ig-media { padding-top: 168px !important; }
+.ig-sticker.big { padding: 10px 18px !important; }
+.ig-sticker.big .i { font-size: 30px !important; } .ig-sticker.big .w { font-size: 22px !important; } .ig-sticker.big .p { font-size: 14px !important; }
+.ig-sticker .p { color: #333 !important; font-weight: 700 !important; }
+.ig-post.popping .burst::after { display: none !important; }
+@media (max-width: 1000px) { .ig-media { min-height: 360px; } .ig-post.revealed .ig-media { padding-top: 150px !important; } }
+
+.bx-hero .ig-btn.grad, .bx-hero button.ig-btn, body.ig-dark .bx-hero .ig-btn.grad { background: #fff !important; color: #5a3bf0 !important;
+  box-shadow: 0 8px 22px rgba(40,10,120,.28) !important; }
+.bx-hero .ig-sub { opacity: .92 !important; }
+
+/* More menu: dark text on the light card (light mode), light text on the dark card (dark mode) */
+.ig-left .ig-rail .ig-more-menu a, .ig-left .ig-rail .ig-more-menu a span, .ig-left .ig-rail .ig-more-menu a .ig-ic,
+.ig-left .ig-rail .ig-more-menu a .ig-ic * { color: var(--ink) !important; }
+.ig-left .ig-rail .ig-more-menu a:hover { background: rgba(108,76,255,.10) !important; }
+
+.ig-left .ig-rail .ig-more-menu a span:not(.tip):not(.ig-me-av), .ig-left .ig-rail .ig-more-menu a .ig-ic:not(.tip) { color: var(--ink) !important; }
+
+/* ===== demo polish: 16:9 layout, signals, compact 4-language strip, stress grid, Arabic typography ===== */
+.gradio-container { max-width: 1560px !important; }
+.ig-center { max-width: 860px !important; }
+.ig-right { position: sticky !important; top: 16px !important; align-self: flex-start !important; }
+.ig-sigs { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px 22px 10px; }
+.ig-sig { font-size: 13px; font-weight: 600; padding: 5px 10px; border-radius: 10px; background: rgba(108,76,255,.10); color: var(--ink) !important; }
+.ig-sig.ok { background: rgba(22,163,74,.12); } .ig-sig.bad { background: rgba(220,38,38,.12); }
+.ig-sig * { color: inherit !important; }
+.ig-msg .ig-sigs { padding: 2px 0 8px; }
+.ig-ml-row { grid-template-columns: repeat(2, 1fr) !important; }
+.ig-ml { text-align: start; }
+.ig-ml .w { display: inline-block; white-space: nowrap; font-size: 12px !important; padding: 3px 9px; border-radius: 8px; margin-top: 6px;
+  background: color-mix(in srgb, var(--vc) 13%, transparent); }
+.ig-ml .c.na, .bx-lc .q.na { font-style: italic; opacity: .7; font-size: 12px !important; font-weight: 500 !important; }
+.bx-lgrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 12px 14px 4px; }
+.bx-lc { border-radius: 22px; overflow: hidden; background: var(--card); border: 2px solid var(--line); display: flex; flex-direction: column; }
+.bx-lc .hd { background: var(--lg); color: #fff !important; font-weight: 700; padding: 10px 14px; font-size: 15px; }
+.bx-lc .q { font-size: 15px; font-weight: 600; line-height: 1.45; padding: 10px 14px; flex: 1; }
+.bx-lc .vs { padding: 8px 14px 12px; display: grid; gap: 8px; border-top: 1px solid var(--line); }
+.bx-lc .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
+.bx-lc .who { width: 100%; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .8px; color: var(--ink-3); }
+.bx-lc .ok { color: #16a34a; font-weight: 700; font-size: 12px; } .bx-lc .flip { color: #fff !important; background: #dc2626; border-radius: 6px; padding: 1px 6px; font-weight: 700; font-size: 12px; }
+.bx-lc .ref { color: var(--ink-3); font-size: 12px; font-weight: 600; } .bx-lc .cf { font-size: 12px; color: var(--ink-3); }
+@media (max-width: 1280px) { .bx-lgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) { .bx-lgrid { grid-template-columns: 1fr; } }
+/* Arabic: right-to-left with room for dots and diacritics */
+[dir=rtl].q, .ig-media .q[dir=rtl], .ig-kbm .kx[dir=rtl], .bx-lc .q[dir=rtl], .ig-viewer .claim .q[dir=rtl], .ig-ml .c[dir=rtl], .ig-ev-t[dir=rtl] {
+  line-height: 1.8 !important; font-family: 'Noto Sans Arabic', var(--font) !important; }
+.ig-media .q[dir=rtl] { letter-spacing: 0 !important; }
+
+/* sticker legend: even badge column, one line each, padded inside its card */
+.ig-right .pv-bare > .ig-legend { padding: 16px 18px !important; display: grid !important; gap: 10px !important; border-radius: 24px; }
+.ig-right .ig-legend > div { display: grid !important; grid-template-columns: 158px 1fr; align-items: center; gap: 12px; }
+.ig-right .ig-legend .ig-sticker.small { width: 100%; justify-content: center; white-space: nowrap; box-sizing: border-box;
+  padding: 5px 8px !important; margin: 0 !important; }
+.ig-right .ig-legend .ig-sticker.small .w { font-size: 12px !important; letter-spacing: .3px; }
+.ig-right .ig-legend span:not(.ig-sticker):not(.i):not(.w):not(.p) { font-size: 14px; line-height: 1.3; }
+
+.ig-right { max-width: 370px !important; min-width: 340px !important; }
+.ig-right .ig-legend > div { grid-template-columns: 146px 1fr !important; }
+.ig-right .ig-legend span:not(.ig-sticker):not(.i):not(.w):not(.p) { white-space: nowrap; }
+
+.ig-right .ig-legend > div { grid-template-columns: 136px 1fr !important; gap: 10px !important; }
+.ig-right .ig-legend span:not(.ig-sticker):not(.i):not(.w):not(.p) { white-space: normal !important; font-size: 13.5px !important; }
+.ig-right .ig-legend .ig-sticker.small .w { font-size: 11.5px !important; }
+"""
 
 
 def _supported_kwargs(fn: Any, **kwargs: Any) -> dict[str, Any]:
@@ -2545,9 +2639,6 @@ def _supported_kwargs(fn: Any, **kwargs: Any) -> dict[str, Any]:
     return {k: v for k, v in kwargs.items() if k in params}
 
 
-NAV_PAGES = (("cover", "Cover"), ("check", "Check"), ("world", "Stress"), ("translate", "Translate"), ("guide", "Guide"))
-
-
 def build_gradio_app(engine: Any) -> Any:
     import gradio as gr
 
@@ -2557,194 +2648,204 @@ def build_gradio_app(engine: Any) -> Any:
         source_map = dict(zip(corpus["doc_id"].astype(str), corpus["source"].astype(str)))
 
     ver_tag = str(getattr(engine, "verifier_version", "v1")).upper()
+    cache, kb = _real_sources(engine)
+    stories = _stories_payload(cache, source_map)
 
-    def _all_languages(res: dict[str, Any]) -> str:
+    # feed: cached pipeline verdicts interleaved with ALL evidence-archive passages (rotating languages, varied topics);
+    # the first few are shown, the rest load as you scroll (infinite feed like Instagram)
+    by_lang: dict[str, list[dict[str, Any]]] = {lang: [] for lang in LANGS}
+    for p in kb:
+        by_lang.setdefault(str(p.get("lang", "en")), []).append(p)
+    for lang in by_lang:
+        by_lang[lang].sort(key=lambda x: str(x.get("topic", "")))
+        half = len(by_lang[lang]) // 2   # offset each language so neighbouring posts are about different topics
+        by_lang[lang] = by_lang[lang][half:] + by_lang[lang][:half] if lang in ("hi", "ru") else by_lang[lang]
+    picked = []
+    for k in range(max((len(v) for v in by_lang.values()), default=0)):
+        for lang in LANGS:
+            if k < len(by_lang.get(lang, [])):
+                picked.append(by_lang[lang][k])
+    cached_posts = [_post_html(r, source_map, kind="cache", pid=f"c{i}") for i, r in enumerate((cache.get("tab1") or {}).values())
+                    if isinstance(r, dict) and r.get("verdict")]
+    # the pipeline's cached 4-language test runs are real results too: show them as carousel posts in the feed
+    stress_posts = [_render_stress_html(v) for v in (cache.get("tab2") or {}).values() if isinstance(v, dict) and v.get("rows")]
+    kb_posts = [_kb_post_html(p) for p in picked]
+    pools, cursor, feed_items = {"v": cached_posts, "s": stress_posts, "k": kb_posts}, {"v": 0, "s": 0, "k": 0}, []
+    while any(cursor[t] < len(pools[t]) for t in pools):
+        for t in ("v", "k", "s", "k"):
+            if cursor[t] < len(pools[t]):
+                feed_items.append(pools[t][cursor[t]])
+                cursor[t] += 1
+    first = 8
+    base_feed_html = (
+        "<div class='bx-feed'>" + "".join(feed_items[:first])
+        + "".join(x.replace("<article class='ig-post", "<article class='ig-post ig-pending", 1) for x in feed_items[first:])
+        + "</div><div class='ig-sentinel'><span class='ig-spin'></span></div>"
+        + f"<div class='ig-caught'>{_icon('check')}<b>You're all caught up</b>"
+          "<span>You've seen all the posts from the pipeline and the evidence archive.</span></div>"
+    )
+
+    def _translations(res: dict[str, Any]) -> dict[str, str] | None:
         src = res["detected_lang"]
         try:
-            translations = {lang: engine.translate_claim(res["claim"], src, lang) for lang in LANGS}
+            return {lang: engine.translate_claim(res["claim"], src, lang) for lang in LANGS}
         except Exception as exc:  # translation must never break the verdict
             print(f"[WARN] all-language panel skipped: {exc}")
+            return None
+
+    def run_check(claim_text: str, threshold: float, min_ev_score: float, posts: list[str]) -> tuple[str, list[str], str]:
+        posts = list(posts or [])
+        if normalize_text(claim_text):
+            res = engine.fact_check(claim_text, threshold=threshold, min_evidence_score=min_ev_score)
+            posts.insert(0, _post_html(res, source_map, kind="mine", translations=_translations(res), pid=f"m{len(posts)}"))
+        return (f"<div class='bx-feed bx-mine'>{''.join(posts)}</div>" if posts else ""), posts, ""
+
+    def run_chat(text: str, threshold: float, min_ev_score: float, log: list[str]) -> tuple[str, list[str], str]:
+        log = list(log or [])
+        if normalize_text(text):
+            res = engine.fact_check(text, threshold=threshold, min_evidence_score=min_ev_score)
+            log += [_chat_user_html(text), _chat_bot_html(res, source_map, _translations(res))]
+        return f"<div class='ig-chat-scroll'>{CHAT_WELCOME_HTML}{''.join(log)}</div>", log, ""
+
+    def run_stress(claim: str, threshold: float, min_ev_score: float) -> str:
+        if not normalize_text(claim):
             return ""
-        return _render_multilang_html(res, translations)
+        return _render_stress_html(engine.stress_test_4lang(claim, threshold=threshold, min_evidence_score=min_ev_score))
 
-    def run_tab1(claim_text: str, threshold: float, min_ev_score: float) -> tuple[str, str, str]:
-        if not normalize_text(claim_text):
-            return EMPTY_STATE_HTML, "", ""
-        res = engine.fact_check(claim_text, threshold=threshold, min_evidence_score=min_ev_score)
-        return _render_verdict_html(res), _all_languages(res), _render_evidence_html(
-            res["evidences"],
-            best_score=res.get("best_evidence_score"),
-            min_score=float(min_ev_score),
-            source_map=source_map,
-            user_lang=res["detected_lang"],
-        )
+    def run_translate(text: str, src: str, tgt: str) -> tuple[str, str]:
+        if not normalize_text(text):
+            return "", ""
+        res = engine.translate(text, src_lang=src, tgt_lang=tgt)
+        return _render_translation_html(res), res["translation"]
 
-    def run_tab2(en_claim: str, threshold: float, min_ev_score: float) -> str:
-        if not normalize_text(en_claim):
-            return ("<div class='np'><div class='np-wait'><div class='big'>Type a claim first (English, हिन्दी, العربية or Русский)</div>"
-                    "<p>Then press the button and our four desks will each check it.</p></div></div>")
-        return _render_stress_html(engine.stress_test_4lang(en_claim, threshold=threshold, min_evidence_score=min_ev_score))
+    def _go_js(view: str) -> str:
+        return f"() => {{ if (window.igView) window.igView('{view}'); }}"
 
-    def _make_quick_handler(item: dict[str, str]):
-        def _handler(threshold: float, min_ev_score: float) -> tuple[str, str, str, str, str]:
-            v_html, m_html, e_html = run_tab1(item["claim"], threshold, min_ev_score)
-            return item["claim"], item["en_seed"], v_html, m_html, e_html
-        return _handler
-
-    def _go_js(pid: str) -> str:
-        return f"() => {{ if (window.pvGo) window.pvGo('{pid}'); }}"
-
-    def nav_row(current: str) -> None:
-        with gr.Row(elem_classes=["np-nav"]):
-            for pid, label in NAV_PAGES:
-                cls = ["np-nav-btn"] + (["np-nav-active"] if pid == current else [])
-                b = gr.Button(label, elem_classes=cls, size="sm", min_width=120)
-                b.click(fn=None, js=_go_js(pid))
-
-    def turn_button(label: str, pid: str) -> None:
-        b = gr.Button(label, elem_classes=["np-turn"])
-        b.click(fn=None, js=_go_js(pid))
-
-    blocks_kwargs = _supported_kwargs(
-        gr.Blocks.__init__, title="The PolyVerity Times — Check if it's true", head=UI_FONTS_HEAD, js=UI_APP_JS
+    # slim icon rail fixed to the left edge (bottom tab bar on phones); labels appear on hover
+    nav = (
+        "<nav class='ig-rail' aria-label='Main'>"
+        "<a class='ig-rail-logo' data-view='home' aria-label='PolyVerity'><span class='mk'>✓</span><span class='tip'>PolyVerity</span></a>"
+        "<div class='ig-rail-main'>"
+        f"<a data-view='home' class='on' aria-label='Home'>{_icon('home')}<span class='tip'>Home</span></a>"
+        f"<a data-view='chat' aria-label='Messages'>{_icon('share')}<span class='tip'>Messages</span></a>"
+        f"<a data-view='world' aria-label='4 Languages'>{_icon('globe')}<span class='tip'>4 Languages</span></a>"
+        f"<a data-view='translate' aria-label='Translate'>{_icon('translate')}<span class='tip'>Translate</span></a>"
+        f"<a class='ig-rail-likes' aria-label='Liked posts'>{_icon('heart')}<span class='tip'>Liked posts</span></a>"
+        "<a class='ig-me' aria-label='Profile'><span class='ig-me-av'>?</span><span class='tip ig-me-name'>Sign in</span></a>"
+        "</div>"
+        f"<div class='ig-rail-bottom'><a class='ig-rail-more' aria-label='More'>{_icon('menu')}<span class='tip'>More</span></a></div>"
+        "<div class='ig-more-menu'>"
+        f"<a class='ig-theme' role='button'>{_icon('moon')}<span>Dark mode</span></a>"
+        f"<a class='ig-lang-btn' role='button'>{_icon('translate')}<span>Language</span></a>"
+        f"<a class='ig-signout' role='button'>{_icon('logout')}<span>Sign in</span></a>"
+        "</div></nav>"
     )
+    legend = "".join(f"<div>{_sticker(k, 'small')}<span>{VERDICT_PLAIN[k]}</span></div>"
+                     for k in ("Supports", "Refutes", "Not Enough Info", ABSTAIN_LABEL, NO_EVIDENCE_LABEL))
+    side = (
+        f"<div class='ig-profile'>{_avatar('en', 'lg')}<div><div class='u'>polyverity {_verified()}</div>"
+        "<div class='s'>Cross-lingual fact-checking<br>English · हिन्दी · العربية · Русский</div></div></div>"
+        f"<div class='ig-side-h'>What the stickers mean</div><div class='ig-legend'>{legend}</div>"
+    )
+    examples = CURATED_DEMO_CLAIMS[:4]
+
+    app_js = UI_APP_JS.replace("__I18N__", json.dumps(_i18n_map(), ensure_ascii=False))
+    blocks_kwargs = _supported_kwargs(gr.Blocks.__init__, title="PolyVerity — Is it true?", head=UI_FONTS_HEAD, js=app_js)
     with gr.Blocks(**blocks_kwargs) as demo:
         # CSS is injected through an HTML block so it works the same on Gradio 5 and 6.
         gr.HTML(f"<style>{UI_CSS}</style>", elem_classes=["pv-bare"])
+        posts_state, chat_state = gr.State([]), gr.State([])
+        with gr.Row(elem_classes=["ig-shell"]):
+            with gr.Column(elem_classes=["ig-left"], scale=0, min_width=76):
+                gr.HTML(nav, elem_classes=["pv-bare"])
 
-        # Each section is an open two-page spread: a gr.Row holding a left and a right page column.
-        def spread(pid: str):
-            return gr.Row(elem_id=f"pv-spread-{pid}", elem_classes=["np-spread"], equal_height=True)
+            with gr.Column(elem_classes=["ig-center"], scale=1, min_width=0):
+                # ---------------- Home: stories + composer + feed ----------------
+                with gr.Column(elem_id="ig-view-home", elem_classes=["ig-view", "active"]):
+                    gr.HTML(_stories_bar_html(stories), elem_classes=["pv-bare"])
+                    with gr.Column(elem_classes=["ig-card", "bx-hero"]):
+                        gr.HTML("<div class='ig-hello'></div><div class='ig-h1'>Is it true?</div><p class='ig-sub'>Check any claim in English, हिन्दी, العربية "
+                                "or Русский. Your check appears as a new post.</p>", elem_classes=["pv-bare"])
+                        claim_box = gr.Textbox(lines=2, show_label=False, label="Claim", elem_classes=["ig-composer"],
+                                               placeholder="Paste a claim or a forwarded message…")
+                        check_btn = gr.Button("Check claim", elem_id="ig-check-btn", elem_classes=["ig-btn", "grad"])
+                        with gr.Row(elem_classes=["ig-chips"]):
+                            quick = [(gr.Button(c["pill"], elem_classes=["ig-chip"], size="sm"), c) for c in examples]
+                    user_feed = gr.HTML(elem_classes=["pv-bare"])
+                    gr.HTML(base_feed_html, elem_classes=["pv-bare"])
 
-        def page(side: str):
-            return gr.Column(elem_classes=["np-page", f"np-{side}"], scale=1, min_width=0)
+                # ---------------- Profile: liked posts + highlights of past searches (kept in this browser) ----------------
+                with gr.Column(elem_id="ig-view-profile", elem_classes=["ig-view"]):
+                    gr.HTML("<div id='ig-profile-root'></div>", elem_classes=["pv-bare"])
 
-        gr.HTML(_rails_html(*_rail_sources(engine)), elem_classes=["pv-bare"])
-
-        # ------------------------------ Page 1: the folded cover ------------------------------
-        with gr.Row(elem_id="pv-spread-cover", elem_classes=["np-spread"], equal_height=True):
-            with gr.Column(elem_classes=["np-page", "np-coverpage"], scale=1, min_width=0):
-                gr.HTML(_cover_html(), elem_classes=["pv-bare"])
-                turn_button("Open the paper  →", "check")
-
-        # ------------------------------ Pages 3–4: Fact Check Desk ------------------------------
-        with spread("check"):
-            with page("left"):
-                nav_row("check")
-                gr.HTML(_section_head(2, "Live Fact-Check", "Paste a claim in any of 4 languages. We stamp the verdict."), elem_classes=["pv-bare"])
-                gr.HTML(_step_label("1", "Your claim", "English, हिन्दी, العربية or Русский"),
-                        elem_classes=["pv-bare"])
-                claim_box = gr.Textbox(lines=2, value="", label="Your claim", show_label=False,
-                                       placeholder="For example: Drinking hot water cures COVID-19")
-                with gr.Row():
-                    verify_btn = gr.Button("Check it  →", elem_classes=["np-go"], scale=3)
-                    clear_btn = gr.Button("Clear", elem_classes=["np-clear"], scale=1)
-                gr.HTML(_step_label("2", "Or tap an example"),
-                        elem_classes=["pv-bare"])
-                quick_btns: list[tuple[Any, dict[str, str]]] = []
-                examples = [CURATED_DEMO_CLAIMS[k] for k in (0, 1, 2, 3)]   # Hindi, Russian, Arabic, English
-                for i in range(0, len(examples), 2):
+                # ---------------- Messages: chat with PolyVerity ----------------
+                with gr.Column(elem_id="ig-view-chat", elem_classes=["ig-view", "ig-card"]):
+                    gr.HTML(f"<div class='ig-chat-head'>{_avatar('en', 'sm')}<b>polyverity</b>{_verified()}<span>● online</span></div>",
+                            elem_classes=["pv-bare"])
+                    chat_log = gr.HTML(f"<div class='ig-chat-scroll'>{CHAT_WELCOME_HTML}</div>", elem_id="ig-chat-log", elem_classes=["pv-bare"])
+                    with gr.Row(elem_classes=["ig-chips"]):
+                        chat_quick = [(gr.Button(c["pill"], elem_classes=["ig-chip"], size="sm"), c) for c in examples]
                     with gr.Row():
-                        for item in examples[i:i + 2]:
-                            btn = gr.Button(item["pill"], elem_classes=["np-clip"])
-                            quick_btns.append((btn, item))
-                multilang_out = gr.HTML(elem_classes=["pv-bare"])
-            with page("right"):
-                gr.HTML(_folio(3, "Today's verdict"), elem_classes=["pv-bare"])
-                verdict_out = gr.HTML(value=EMPTY_STATE_HTML, elem_classes=["pv-bare"])
-                evidence_out = gr.HTML(elem_classes=["pv-bare"])
+                        chat_in = gr.Textbox(lines=1, show_label=False, label="Message", scale=5, elem_classes=["ig-chat-in"],
+                                             placeholder="Message… (paste a forward)")
+                        chat_send = gr.Button("Send", elem_classes=["ig-btn"], scale=1, min_width=90)
 
-        # ------------------------------ Pages 5–6: World Desk ------------------------------
-        with spread("world"):
-            with page("left"):
-                nav_row("world")
-                gr.HTML(_section_head(4, "The Stress Test", "One claim in any of the 4 languages, translated into the other three. "
-                                      "A trustworthy checker gives the same verdict every time."), elem_classes=["pv-bare"])
-                gr.HTML(_step_label("1", "Your claim", "English, हिन्दी, العربية or Русский"), elem_classes=["pv-bare"])
-                en_seed_box = gr.Textbox(lines=2, value=CURATED_DEMO_CLAIMS[3]["en_seed"], label="Claim (English, Hindi, Arabic or Russian)",
-                                         show_label=False)
-                stress_btn = gr.Button("Run the 4-language test  →", elem_classes=["np-go"])
-            with page("right"):
-                gr.HTML(_folio(5, "PolyVerity vs baseline"), elem_classes=["pv-bare"])
-                stress_out = gr.HTML(value=("<div class='np'><div class='np-wait'><div class='big'>Ready for the stress test</div>"
-                                            "<p>Press the button to compare.</p></div></div>"),
-                                     elem_classes=["pv-bare"])
+                # ---------------- 4 Languages: stress test ----------------
+                with gr.Column(elem_id="ig-view-world", elem_classes=["ig-view"]):
+                    with gr.Column(elem_classes=["ig-card"]):
+                        gr.HTML("<div class='ig-h1'>Same claim, 4 languages</div><p class='ig-sub'>Type a claim in any of the 4 languages. "
+                                "It is translated into the other three and each version is checked separately.</p>",
+                                elem_classes=["pv-bare"])
+                        seed_box = gr.Textbox(lines=2, show_label=False, label="Claim", elem_classes=["ig-input"],
+                                              value=CURATED_DEMO_CLAIMS[3]["en_seed"])
+                        stress_btn = gr.Button("Run the 4-language test", elem_classes=["ig-btn", "grad"])
+                    stress_out = gr.HTML(elem_classes=["pv-bare"])
 
-        # ------------------------------ Pages 6–7: Translation Desk ------------------------------
-        lang_choices = [("English", "en"), ("हिन्दी · Hindi", "hi"), ("العربية · Arabic", "ar"), ("Русский · Russian", "ru")]
-        with spread("translate"):
-            with page("left"):
-                nav_row("translate")
-                gr.HTML(_section_head(6, "The Translation Desk", "Read any text in your own language."), elem_classes=["pv-bare"])
-                gr.HTML(_step_label("1", "Text to translate"), elem_classes=["pv-bare"])
-                tr_in = gr.Textbox(lines=3, value="", label="Text to translate", show_label=False,
-                                   placeholder="Type or paste text in English, हिन्दी, العربية or Русский")
-                gr.HTML(_step_label("2", "From"), elem_classes=["pv-bare"])
-                tr_from = gr.Radio(choices=[("Detect it for me", "auto")] + lang_choices, value="auto",
-                                   show_label=False, elem_classes=["np-radio"])
-                gr.HTML(_step_label("3", "Into"), elem_classes=["pv-bare"])
-                tr_to = gr.Radio(choices=lang_choices, value="en", show_label=False, elem_classes=["np-radio"])
-                tr_btn = gr.Button("Translate  →", elem_classes=["np-go"])
-            with page("right"):
-                gr.HTML(_folio(7, "Translation"), elem_classes=["pv-bare"])
-                tr_out = gr.HTML(value=TRANSLATE_EMPTY_HTML, elem_classes=["pv-bare"])
-                tr_state = gr.State("")
-                tr_check_btn = gr.Button("Fact-check this translation  →", elem_classes=["np-turn"])
+                # ---------------- Translate ----------------
+                with gr.Column(elem_id="ig-view-translate", elem_classes=["ig-view"]):
+                    lang_choices = [("English", "en"), ("हिन्दी", "hi"), ("العربية", "ar"), ("Русский", "ru")]
+                    with gr.Column(elem_classes=["ig-card"]):
+                        gr.HTML("<div class='ig-h1'>Translate</div><p class='ig-sub'>NLLB-200 translation between the 4 languages.</p>",
+                                elem_classes=["pv-bare"])
+                        tr_in = gr.Textbox(lines=3, show_label=False, label="Text", elem_classes=["ig-input"],
+                                           placeholder="Type or paste text…")
+                        gr.HTML("<div class='ig-side-h'>From</div>", elem_classes=["pv-bare"])
+                        tr_from = gr.Radio(choices=[("Detect", "auto")] + lang_choices, value="auto", show_label=False, label="From", elem_classes=["ig-radio"])
+                        gr.HTML("<div class='ig-side-h'>Into</div>", elem_classes=["pv-bare"])
+                        tr_to = gr.Radio(choices=lang_choices, value="en", show_label=False, label="Into", elem_classes=["ig-radio"])
+                        tr_btn = gr.Button("Translate", elem_classes=["ig-btn"])
+                    tr_out = gr.HTML(elem_classes=["pv-bare"])
+                    tr_state = gr.State("")
+                    tr_check_btn = gr.Button("Fact-check this translation", elem_classes=["ig-btn", "grad"])
 
-        # ------------------------------ Pages 8–9: Reader's Guide ------------------------------
-        guide_left, guide_right = _guide_html(engine)
-        with spread("guide"):
-            with page("left"):
-                nav_row("guide")
-                gr.HTML(_section_head(8, "Reader's Guide", "What our stamps mean."),
-                        elem_classes=["pv-bare"])
-                gr.HTML(guide_left, elem_classes=["pv-bare"])
-            with page("right"):
-                gr.HTML(_folio(9, "Letters"), elem_classes=["pv-bare"])
-                gr.HTML(guide_right, elem_classes=["pv-bare"])
-                with gr.Accordion("Editor's settings (optional)", open=False):
-                    thresh_slider = gr.Slider(
-                        minimum=0.35, maximum=0.95, value=float(engine.default_threshold), step=0.01,
-                        label="How sure must we be before printing an answer?",
-                        info="Higher = more “unsure” answers, but firm answers are more reliable.",
-                    )
-                    min_ev_slider = gr.Slider(
-                        minimum=0.40, maximum=0.85, value=float(MIN_EVIDENCE_SIMILARITY), step=0.01,
-                        label="How close must the evidence be?",
-                        info="If nothing is at least this similar, we print “no evidence found”.",
-                    )
-                with gr.Row():
-                    turn_button("← Back to the cover", "cover")
-                    turn_button("Check a claim now →", "check")
+            with gr.Column(elem_classes=["ig-right"], scale=0, min_width=280):
+                gr.HTML(side, elem_classes=["pv-bare"])
+                # the model's calibrated defaults (no settings panel shown to visitors)
+                thresh_slider = gr.State(float(engine.default_threshold))
+                min_ev_slider = gr.State(float(MIN_EVIDENCE_SIMILARITY))
 
-        # -------------------------------- Wiring --------------------------------
-        verify_btn.click(fn=run_tab1, inputs=[claim_box, thresh_slider, min_ev_slider], outputs=[verdict_out, multilang_out, evidence_out])
-        claim_box.submit(fn=run_tab1, inputs=[claim_box, thresh_slider, min_ev_slider], outputs=[verdict_out, multilang_out, evidence_out])
-        clear_btn.click(fn=lambda: ("", EMPTY_STATE_HTML, "", ""), outputs=[claim_box, verdict_out, multilang_out, evidence_out])
-        for btn, item in quick_btns:
-            btn.click(
-                fn=_make_quick_handler(item),
-                inputs=[thresh_slider, min_ev_slider],
-                outputs=[claim_box, en_seed_box, verdict_out, multilang_out, evidence_out],
-            )
-        stress_btn.click(fn=run_tab2, inputs=[en_seed_box, thresh_slider, min_ev_slider], outputs=[stress_out])
+        # -------------------------------- wiring --------------------------------
+        check_btn.click(run_check, [claim_box, thresh_slider, min_ev_slider, posts_state], [user_feed, posts_state, claim_box])
+        claim_box.submit(run_check, [claim_box, thresh_slider, min_ev_slider, posts_state], [user_feed, posts_state, claim_box])
+        for btn, item in quick:
+            btn.click(lambda t, m, p, c=item["claim"]: run_check(c, t, m, p), [thresh_slider, min_ev_slider, posts_state],
+                      [user_feed, posts_state, claim_box])
+        chat_send.click(run_chat, [chat_in, thresh_slider, min_ev_slider, chat_state], [chat_log, chat_state, chat_in])
+        chat_in.submit(run_chat, [chat_in, thresh_slider, min_ev_slider, chat_state], [chat_log, chat_state, chat_in])
+        for btn, item in chat_quick:
+            btn.click(lambda t, m, lg, c=item["claim"]: run_chat(c, t, m, lg), [thresh_slider, min_ev_slider, chat_state],
+                      [chat_log, chat_state, chat_in])
+        stress_btn.click(run_stress, [seed_box, thresh_slider, min_ev_slider], [stress_out])
+        seed_box.submit(run_stress, [seed_box, thresh_slider, min_ev_slider], [stress_out])
+        tr_btn.click(run_translate, [tr_in, tr_from, tr_to], [tr_out, tr_state])
+        tr_in.submit(run_translate, [tr_in, tr_from, tr_to], [tr_out, tr_state])
+        tr_check_btn.click(lambda t: t, [tr_state], [claim_box]).then(fn=None, js=_go_js("home"))
 
-        def run_translate(text: str, src: str, tgt: str) -> tuple[str, str]:
-            if not normalize_text(text):
-                return TRANSLATE_EMPTY_HTML, ""
-            res = engine.translate(text, src_lang=src, tgt_lang=tgt)
-            return _render_translation_html(res), res["translation"]
-
-        tr_btn.click(fn=run_translate, inputs=[tr_in, tr_from, tr_to], outputs=[tr_out, tr_state])
-        tr_in.submit(fn=run_translate, inputs=[tr_in, tr_from, tr_to], outputs=[tr_out, tr_state])
-        tr_check_btn.click(fn=lambda t: t, inputs=[tr_state], outputs=[claim_box]).then(fn=None, js=_go_js("check"))
-        en_seed_box.submit(fn=run_tab2, inputs=[en_seed_box, thresh_slider, min_ev_slider], outputs=[stress_out])
-
-    # Gradio 6 moved head/js from Blocks() to launch(). Wrap launch() so the page-turn / intro scripts and fonts are
-    # always injected, including when the notebook calls a plain `app.launch(share=True)`.
+    # Gradio 6 moved head/js from Blocks() to launch(). Wrap launch() so the app scripts and fonts are always injected,
+    # including when the notebook calls a plain `app.launch(share=True)`.
     launch_extra = _supported_kwargs(
         gr.Blocks.launch,
-        **{k: v for k, v in {"head": UI_FONTS_HEAD, "js": UI_APP_JS}.items() if k not in blocks_kwargs},
+        **{k: v for k, v in {"head": UI_FONTS_HEAD, "js": app_js}.items() if k not in blocks_kwargs},
     )
     demo._pv_launch_kwargs = launch_extra
     _orig_launch = demo.launch
